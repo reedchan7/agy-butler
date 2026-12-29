@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Butler</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="shell">
+    <aside id="rail" class="rail" aria-label="Spaces">
+      <div class="rail-head">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" class="icon">
+              <circle cx="12" cy="12" r="2.6"></circle>
+              <circle cx="6" cy="7.5" r="1.6"></circle>
+              <circle cx="18" cy="7.5" r="1.6"></circle>
+              <circle cx="12" cy="18.5" r="1.6"></circle>
+              <path d="M7.4 8.5 10 10.6M16.6 8.5 14 10.6M12 14.6v2.3"></path>
+            </svg>
+          </span>
+          <span class="brand-name">Butler</span>
+        </div>
+        <button id="btn-new-space-rail" class="btn-icon" title="New Space" aria-label="New Space">
+          <svg viewBox="0 0 24 24" class="icon"><path d="M12 5v14M5 12h14"></path></svg>
+        </button>
+      </div>
+      <div id="rail-spaces" class="rail-list"></div>
+      <div class="rail-foot">
+        <div id="watchdog-pill" class="health-pill">
+          <span class="dot dot-muted"></span>
+          <span class="health-text">Checking…</span>
+        </div>
+        <button id="btn-backup-rail" class="btn-ghost btn-xs" title="Create online SQLite backup">Backup</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header id="topbar" class="topbar"></header>
+      <nav id="subnav" class="subnav hidden" role="tablist"></nav>
+      <div id="content" class="content"></div>
+    </main>
+  </div>
+
+  <div id="drawer-backdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-label="Task Details">
+    <aside id="drawer-panel" class="drawer-panel"></aside>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="modal-card" class="modal-card"></div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

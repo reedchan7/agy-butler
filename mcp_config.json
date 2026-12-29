@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "core": {
+      "command": "bun",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/server.ts",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

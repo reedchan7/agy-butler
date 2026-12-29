@@ -1,0 +1,22 @@
+{
+  "name": "agy-butler",
+  "version": "1.0.0",
+  "description": "Chief-of-Staff project coordinator, parallel worktree thread scheduler, code-enforced guardrails, shared project memory, and split-pane Command Center for Antigravity (Bun + TypeScript).",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "bun": ">=1.5.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:ui": "bun build sidecars/butler/app.ts --target=browser --outfile=sidecars/butler/app.js",
+    "test": "bun run build:ui && bun test tests",
+    "validate": "agy plugin validate --strict .",
+    "install:plugin": "bun scripts/install.ts",
+    "uninstall:plugin": "bun scripts/install.ts --uninstall"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
+  }
+}

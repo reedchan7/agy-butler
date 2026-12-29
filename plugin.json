@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-butler",
+  "displayName": "Butler",
+  "version": "1.0.0",
+  "description": "Chief-of-Staff coordinator for multi-thread projects: parallel git worktree execution, code-enforced guardrails, working-state ledger, shared project memory, and native split-pane Command Center.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "reedchan7",
+    "url": "https://github.com/reedchan7"
+  },
+  "repository": "https://github.com/reedchan7/agy-butler",
+  "license": "MIT",
+  "keywords": [
+    "projects",
+    "coordinator",
+    "super-agent",
+    "worktree",
+    "memory",
+    "orchestration"
+  ],
+  "suggestedPrompts": [
+    "Initialize the current workspace as a Butler Space and open the Command Center",
+    "Split this multi-part engineering goal into parallel worktree tasks with acceptance checks",
+    "Show all pending decisions, active threads, and working-state constraints in this Space"
+  ]
+}

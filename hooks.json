@@ -1,0 +1,56 @@
+{
+  "agy-butler-guardrails": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bun ./scripts/hook.ts",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bun ./scripts/hook.ts",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun ./scripts/hook.ts",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun ./scripts/hook.ts",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "bun ./scripts/hook.ts",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bun ./scripts/hook.ts",
+        "timeout": 15
+      }
+    ]
+  }
+}

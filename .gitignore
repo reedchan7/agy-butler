@@ -1,0 +1,6 @@
+node_modules/
+sidecars/butler/app.js
+.claude/
+.butler-worktrees/
+.DS_Store
+*.log

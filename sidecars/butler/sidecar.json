@@ -1,0 +1,26 @@
+{
+  "command": "bun",
+  "args": ["main.ts"],
+  "restart_policy": "always",
+  "display_name": "Butler",
+  "description": "Persistent Spaces, parallel worktree worker orchestration, Watchdog outbox scheduler, and attention-first Command Center.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Butler",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Butler"
+      },
+      {
+        "path": "/full",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
+        "title": "Butler"
+      }
+    ]
+  }
+}
