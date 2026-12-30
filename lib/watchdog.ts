@@ -1,8 +1,36 @@
-import { ButlerEngine, MODEL_PRESETS, WATCHDOG_LEASE_TTL_MS } from './engine.ts';
+import { ButlerEngine, resolveSpaceModels, WATCHDOG_LEASE_TTL_MS } from './engine.ts';
 import type { EffectRecord, HostClientLike, ModelTier } from './types.ts';
 
 const HEALTH_OK_WRITE_INTERVAL_MS = 60_000;
 const PASSIVE_TAKEOVER_INTERVAL_MS = 10_000;
+const LEASE_RENEW_INTERVAL_MS = 10_000;
+const WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+function resolveIdeLocaleEnv(): string {
+  const explicit =
+    String(process.env.AGY_BUTLER_LOCALE || '').trim() ||
+    String(process.env.ANTIGRAVITY_LOCALE || '').trim();
+  if (explicit) return explicit.toLowerCase();
+  if (process.env.VSCODE_NLS_CONFIG) {
+    try {
+      const parsed = JSON.parse(process.env.VSCODE_NLS_CONFIG) as { locale?: string };
+      if (parsed?.locale) return String(parsed.locale).trim().toLowerCase();
+    } catch {
+      // ignore malformed VSCODE_NLS_CONFIG
+    }
+  }
+  return '';
+}
+
+function preferChineseLocale(spaceName: string, titles: string[] = []): boolean {
+  const explicit = resolveIdeLocaleEnv();
+  if (explicit.startsWith('zh')) return true;
+  if (explicit.startsWith('en')) return false;
+  if (CJK_RE.test(spaceName) || titles.some((t) => CJK_RE.test(t))) return true;
+  const sysLang = String(process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || '').trim().toLowerCase();
+  return sysLang.startsWith('zh');
+}
 
 export interface WatchdogLogger {
   log?: (...args: unknown[]) => void;
@@ -36,6 +64,8 @@ export class ButlerWatchdog {
   firstIdleSeenAt = new Map<string, number>();
   lastHealthOkAtMs = 0;
   lastHealthStatus = '';
+  lastLeaseRenewAtMs = 0;
+  lastWalCheckpointAtMs = 0;
 
   constructor(
     engine: ButlerEngine,
@@ -44,7 +74,7 @@ export class ButlerWatchdog {
       leaseOwner = `watchdog-${process.pid}-${Math.random().toString(36).slice(2, 6)}`,
       tickMs = 2000,
       useAsUser = false,
-      idleGraceMs = 5000,
+      idleGraceMs = 15_000,
       useLease = true,
       logger = console,
     }: WatchdogOptions = {},
@@ -59,27 +89,34 @@ export class ButlerWatchdog {
     this.logger = logger;
   }
 
-  #tryAcquireLease(): boolean {
+  #tryAcquireLease(force = false): boolean {
     if (!this.useLease) {
       this.ownsLease = true;
       return true;
     }
+    const nowMs = this.engine.now();
+    if (!force && this.ownsLease && nowMs - this.lastLeaseRenewAtMs < LEASE_RENEW_INTERVAL_MS) {
+      return true;
+    }
     const res = this.engine.acquireOrRenewWatchdogLease(this.leaseOwner, process.pid, WATCHDOG_LEASE_TTL_MS);
     this.ownsLease = Boolean(res.acquired);
+    if (this.ownsLease) {
+      this.lastLeaseRenewAtMs = nowMs;
+    }
     return this.ownsLease;
   }
 
   start(): boolean {
     if (this.timer) return this.ownsLease;
 
-    if (this.#tryAcquireLease()) {
+    if (this.#tryAcquireLease(true)) {
       this.#startActiveLoop();
       return true;
     }
 
     this.logger.log?.('[butler-watchdog] another live Watchdog holds DB lease; standing by for 10s takeover check');
     this.takeoverTimer = setInterval(() => {
-      if (this.#tryAcquireLease()) {
+      if (this.#tryAcquireLease(true)) {
         if (this.takeoverTimer) clearInterval(this.takeoverTimer);
         this.takeoverTimer = null;
         this.logger.log?.('[butler-watchdog] took over expired DB Watchdog lease');
@@ -92,8 +129,10 @@ export class ButlerWatchdog {
 
   #startActiveLoop(): void {
     this.engine.recoverStartup();
+    this.engine.store.checkpointWal('TRUNCATE');
     this.lastHealthStatus = 'ok';
     this.lastHealthOkAtMs = this.engine.now();
+    this.lastWalCheckpointAtMs = this.lastHealthOkAtMs;
     this.timer = setInterval(() => {
       this.tick().catch((err) => {
         this.logger.error?.(`[butler-watchdog] tick error: ${(err as Error)?.message || err}`);
@@ -158,6 +197,10 @@ export class ButlerWatchdog {
         this.engine.setHealth('watchdog', 'ok', 'Watchdog healthy', 0);
         this.lastHealthStatus = 'ok';
         this.lastHealthOkAtMs = nowMs;
+      }
+      if (summary.polledRuns === 0 && summary.effectsClaimed === 0 && nowMs - this.lastWalCheckpointAtMs >= WAL_CHECKPOINT_INTERVAL_MS) {
+        this.engine.store.checkpointWal('PASSIVE');
+        this.lastWalCheckpointAtMs = nowMs;
       }
     } catch (err) {
       this.lastHealthStatus = 'warn';
@@ -315,6 +358,43 @@ export class ButlerWatchdog {
     }
   }
 
+  async #abortIfStaleOrDeleted({
+    spaceId,
+    taskId = '',
+    runId = '',
+    requirePendingVerdict = false,
+    orphanConversationId = '',
+    reason = 'Project Space or Task was removed before dispatch.',
+  }: {
+    spaceId: string;
+    taskId?: string;
+    runId?: string;
+    requirePendingVerdict?: boolean;
+    orphanConversationId?: string;
+    reason?: string;
+  }): Promise<boolean> {
+    const curSpace = this.engine.getSpace(spaceId);
+    const curTask = taskId ? this.engine.getTask(taskId) : null;
+    const curRun = runId ? this.engine.getRun(runId) : null;
+    const invalid =
+      !curSpace ||
+      Boolean(curSpace.archivedAtMs) ||
+      (Boolean(taskId) && (!curTask || curTask.stage === 'ended')) ||
+      (Boolean(runId) && (!curRun || curRun.status === 'ended')) ||
+      (requirePendingVerdict && curTask?.verdictStatus !== 'pending');
+    if (!invalid) return false;
+
+    if (orphanConversationId) {
+      this.engine.revokeConversation(orphanConversationId, reason);
+      try {
+        await this.host.updateConversation(orphanConversationId, { archived: true });
+      } catch {
+        // best-effort archive of orphan conversation created during mid-flight delete
+      }
+    }
+    return true;
+  }
+
   async #handleLaunchWorker(effect: EffectRecord): Promise<'done' | 'deferred'> {
     const p = effect.payload as Record<string, any>;
     const space = this.engine.getSpace(String(p.spaceId || effect.spaceId));
@@ -357,6 +437,11 @@ export class ButlerWatchdog {
       return 'deferred';
     }
 
+    // Only fast-forward untouched worktrees for dependency-gated tasks that waited on upstream tasks to land.
+    if (task.isolationMode === 'worktree' && !run.kickoffSentAtMs && Array.isArray(task.dependsOn) && task.dependsOn.length > 0) {
+      this.engine.refreshUntouchedWorktreeBase(task.id);
+    }
+
     const slot = this.engine.canAcquireSlot(space.id, { humanPriority: false });
     if (!slot.ok) {
       this.engine.deferEffect(effect.id, 3000, this.leaseOwner);
@@ -367,28 +452,60 @@ export class ButlerWatchdog {
       return 'deferred';
     }
 
+    const workerModel = task.modelId || run.modelTier || task.modelTier || resolveSpaceModels(space).worker;
     let convId = run.conversationId || '';
+    let createdFreshConv = false;
     if (!convId) {
       const created = await this.host.createConversation({
         projectId: space.projectId || process.env.ANTIGRAVITY_PROJECT_ID || '',
         title: `[Butler] ${task.title}`,
-        model: task.modelTier || 'flash',
+        model: workerModel,
         tags: ['butler', 'butler:worker', `butler:space:${space.id}`, `butler:task:${task.id}`],
       });
       convId = created.conversationId || created.id || '';
       if (!convId) {
         throw new Error('CreateConversation returned empty conversationId');
       }
+      createdFreshConv = true;
+      if (
+        await this.#abortIfStaleOrDeleted({
+          spaceId: space.id,
+          taskId: task.id,
+          runId: run.id,
+          orphanConversationId: convId,
+          reason: `Space or task ${task.id} was deleted while creating worker conversation.`,
+        })
+      ) {
+        this.engine.completeEffect(effect.id, this.leaseOwner);
+        return 'done';
+      }
       this.engine.bindRunConversation(run.id, convId);
     }
 
+    if (
+      await this.#abortIfStaleOrDeleted({
+        spaceId: space.id,
+        taskId: task.id,
+        runId: run.id,
+        orphanConversationId: createdFreshConv ? convId : '',
+        reason: `Space or task ${task.id} was deleted before launching worker.`,
+      })
+    ) {
+      this.engine.completeEffect(effect.id, this.leaseOwner);
+      return 'done';
+    }
+
     const triggerLines = [
-      `Start executing task "${task.title}". Follow the injected <butler-worker-contract> in your system context (goal, assigned worktree, active constraints, and done_when criteria).`,
+      `Start executing task "${task.title}". Follow the injected <butler-worker-contract> in your system context (goal, assigned worktree, active constraints, relevant memory, and done_when criteria).`,
     ];
     if (task.isolationMode === 'worktree' && task.branchName) {
-      triggerLines.push(`When finished, create a clean commit on branch "${task.branchName}", then call butler_worker_report(status="ready") with a concise summary.`);
+      triggerLines.push(
+        `Work strictly inside "${task.worktreePath}" (shell commands are auto-anchored there; use absolute paths for file edits). Commit cleanly on branch "${task.branchName}", then report via call_mcp_tool(ServerName="agy-butler_core", ToolName="butler_worker_report", Arguments={ status: "ready", headline: "...", changed: [...], verified: "..." }).`,
+      );
     } else {
-      triggerLines.push('When finished, call butler_worker_report(status="ready"). If human input or approval is needed, call butler_worker_ask and end your turn immediately.');
+      triggerLines.push(
+        'When finished, report via call_mcp_tool(ServerName="agy-butler_core", ToolName="butler_worker_report", Arguments={ status: "ready", headline: "...", changed: [...], verified: "..." }). If human input or approval is needed, call butler_worker_ask on server "agy-butler_core" and end your turn immediately.',
+      );
     }
     if (p.retryInstruction) {
       triggerLines.push(`Additional instruction: ${String(p.retryInstruction)}`);
@@ -396,9 +513,21 @@ export class ButlerWatchdog {
 
     await this.host.sendMessage(convId, triggerLines.join('\n'), {
       title: `Butler Task: ${task.title}`,
-      asUser: false,
+      asUser: this.useAsUser,
+      model: workerModel,
       projectId: space.projectId || undefined,
     });
+
+    if (!this.engine.getRun(run.id) || !this.engine.getSpace(space.id)) {
+      this.engine.revokeConversation(convId, `Space or run ${run.id} vanished right after worker kickoff.`);
+      try {
+        await this.host.updateConversation(convId, { archived: true });
+      } catch {
+        // best-effort archive
+      }
+      this.engine.completeEffect(effect.id, this.leaseOwner);
+      return 'done';
+    }
 
     this.engine.markRunStarted(run.id, convId, { usesHumanSlot: slot.usesHumanSlot, kickoffSent: true });
     this.engine.completeEffect(effect.id, this.leaseOwner);
@@ -444,13 +573,26 @@ export class ButlerWatchdog {
       return 'deferred';
     }
 
+    if (
+      await this.#abortIfStaleOrDeleted({
+        spaceId: space.id,
+        taskId: effect.taskId || '',
+        runId: run?.id || '',
+      })
+    ) {
+      this.engine.completeEffect(effect.id, this.leaseOwner);
+      return 'done';
+    }
+
+    const needsBootstrap = Boolean(this.useAsUser && run && run.generation === 1 && !run.kickoffSentAtMs);
     await this.host.sendMessage(conversationId, String(p.message || ''), {
       title: String(p.title || 'Butler Update'),
-      asUser: false,
+      asUser: needsBootstrap,
+      model: needsBootstrap ? task?.modelId || run?.modelTier || task?.modelTier || 'flash' : undefined,
       projectId: space.projectId || undefined,
     });
 
-    if (run && run.status !== 'running') {
+    if (run && run.status !== 'running' && this.engine.getRun(run.id) && this.engine.getSpace(space.id)) {
       this.engine.markRunStarted(run.id, conversationId, { usesHumanSlot, kickoffSent: true });
     }
     if (run?.id) this.firstIdleSeenAt.delete(run.id);
@@ -458,7 +600,7 @@ export class ButlerWatchdog {
     return 'done';
   }
 
-  async #handleStopWorker(effect: EffectRecord): Promise<'done'> {
+  async #handleStopWorker(effect: EffectRecord): Promise<'done' | 'failed'> {
     const p = effect.payload as Record<string, any>;
     const conversationId = String(p.conversationId || '');
     const space = this.engine.getSpace(effect.spaceId);
@@ -476,8 +618,14 @@ export class ButlerWatchdog {
           projectId: space?.projectId || undefined,
         },
       );
-    } catch {
-      // PreToolUse Stop Fence already blocks any further tool calls
+    } catch (err) {
+      const msg = String((err as Error)?.message || err);
+      const isGone = /not found|404|deleted|archived|does not exist/i.test(msg);
+      if (!isGone && effect.attempts < 3) {
+        this.logger.warn?.(`[butler-watchdog] stop_worker delivery failed for ${conversationId}, retrying: ${msg}`);
+        this.engine.failEffect(effect.id, msg, this.leaseOwner);
+        return 'failed';
+      }
     }
     this.engine.completeEffect(effect.id, this.leaseOwner);
     return 'done';
@@ -505,35 +653,77 @@ export class ButlerWatchdog {
       return 'deferred';
     }
 
-    const preset = MODEL_PRESETS[space.modelPreset] || MODEL_PRESETS.balanced;
+    const models = resolveSpaceModels(space);
     const verifierRun =
       task.latestVerifierRun && task.latestVerifierRun.status === 'pending'
         ? task.latestVerifierRun
         : this.engine.createVerifierRun(task.id);
 
     let convId = verifierRun.conversationId || '';
+    let createdFreshConv = false;
     if (!convId) {
       const created = await this.host.createConversation({
         projectId: space.projectId || process.env.ANTIGRAVITY_PROJECT_ID || '',
         title: `[Verify] ${task.title}`,
-        model: preset.verifier,
+        model: models.verifier,
         tags: ['butler', 'butler:verifier', `butler:space:${space.id}`, `butler:task:${task.id}`],
       });
       convId = created.conversationId || created.id || '';
       if (!convId) throw new Error('CreateConversation returned empty conversationId for verifier');
+      createdFreshConv = true;
+      if (
+        await this.#abortIfStaleOrDeleted({
+          spaceId: space.id,
+          taskId: task.id,
+          runId: verifierRun.id,
+          requirePendingVerdict: true,
+          orphanConversationId: convId,
+          reason: `Space or task ${task.id} was removed while creating verifier conversation.`,
+        })
+      ) {
+        this.engine.completeEffect(effect.id, this.leaseOwner);
+        return 'done';
+      }
       this.engine.bindRunConversation(verifierRun.id, convId);
+    }
+
+    if (
+      await this.#abortIfStaleOrDeleted({
+        spaceId: space.id,
+        taskId: task.id,
+        runId: verifierRun.id,
+        requirePendingVerdict: true,
+        orphanConversationId: createdFreshConv ? convId : '',
+        reason: `Space or task ${task.id} was removed before starting verifier.`,
+      })
+    ) {
+      this.engine.completeEffect(effect.id, this.leaseOwner);
+      return 'done';
     }
 
     const trigger = [
       `Start independent read-only verification for task "${task.title}" (review tier: ${String(p.reviewTier || task.reviewTier || 'standard')}).`,
-      'Inspect the actual worktree diff, test results, and done_when criteria directly without modifying any files, then call butler_verdict_record with your verdict and concrete findings.',
+      `Inspect the actual worktree "${task.worktreePath || '(space folder)'}", git diff, tests, and done_when criteria directly without modifying any files (shell commands are auto-anchored to the worktree).`,
+      'Record your verdict via call_mcp_tool(ServerName="agy-butler_core", ToolName="butler_verdict_record", Arguments={ verdict: "passed"|"rejected", summary: "...", findings: [...] }).',
     ].join('\n');
 
     await this.host.sendMessage(convId, trigger, {
       title: `Verify Task: ${task.title}`,
-      asUser: false,
+      asUser: this.useAsUser,
+      model: models.verifier,
       projectId: space.projectId || undefined,
     });
+
+    if (!this.engine.getRun(verifierRun.id) || !this.engine.getSpace(space.id)) {
+      this.engine.revokeConversation(convId, `Space or verifier run ${verifierRun.id} vanished right after kickoff.`);
+      try {
+        await this.host.updateConversation(convId, { archived: true });
+      } catch {
+        // best-effort archive
+      }
+      this.engine.completeEffect(effect.id, this.leaseOwner);
+      return 'done';
+    }
 
     this.engine.markRunStarted(verifierRun.id, convId, { usesHumanSlot: slot.usesHumanSlot, kickoffSent: true });
     this.engine.completeEffect(effect.id, this.leaseOwner);
@@ -614,46 +804,90 @@ export class ButlerWatchdog {
         }
       }
 
-      const items = [...byTask.values()];
+      const STALE_IF_ENDED = new Set([
+        'report:ready',
+        'needs_approval',
+        'needs_answer',
+        'stalled',
+        'base_outdated',
+        'verdict:passed',
+        'verdict:rejected',
+        'worker_idle_unreported',
+        'silent_stop',
+      ]);
+      const items = [...byTask.values()].filter((eff) => {
+        if (!eff.taskId) return true;
+        const evName = String((eff.payload as Record<string, unknown>)?.event || '');
+        if (!STALE_IF_ENDED.has(evName)) return true;
+        const t = this.engine.getTask(eff.taskId);
+        return Boolean(t && t.stage !== 'ended');
+      });
+      if (items.length === 0) {
+        for (const eff of batch) this.engine.completeEffect(eff.id, this.leaseOwner);
+        return 'done';
+      }
       const openRunning = this.engine
         .listTasks(space.id, { includeEnded: false })
         .filter((t) => t.stage === 'working' && !t.latestRun?.stallReason).length;
 
-      const lines = [
-        `[Butler Watchdog Coalesced Update · ${space.name}]`,
-        `${items.length} update(s) ready for review:`,
-      ];
+      const taskTitles = items.map((eff) => (eff.taskId ? this.engine.getTask(eff.taskId)?.title || '' : '')).filter(Boolean);
+      const isZh = preferChineseLocale(space.name, taskTitles);
+
+      const lines = isZh
+        ? [`[管家后台聚合汇报 · ${space.name}]`, `有 ${items.length} 项进展需要关注：`]
+        : [`[Butler Watchdog Coalesced Update · ${space.name}]`, `${items.length} update(s) ready for review:`];
+
       items.forEach((eff, idx) => {
         const p = (eff.payload || {}) as Record<string, any>;
         const task = eff.taskId ? this.engine.getTask(eff.taskId) : null;
-        const name = task ? `"${task.title}"` : 'Space Notice';
+        const name = task ? (isZh ? `「${task.title}」` : `"${task.title}"`) : isZh ? '空间提醒' : 'Space Notice';
         let sentence = '';
         if (p.event === 'needs_approval' || p.event === 'needs_answer') {
-          sentence = `Needs decision: ${String(p.question?.question || 'pending question')}`;
+          sentence = isZh
+            ? `等你拍板：${String(p.question?.question || '有待确认的问题')}`
+            : `Needs decision: ${String(p.question?.question || 'pending question')}`;
         } else if (p.event === 'verdict:passed') {
-          sentence = `Verification passed (${String(p.verdict?.summary || '').slice(0, 140)}); claim the verdict and propose landing.`;
+          sentence = isZh
+            ? `独立核验已通过（${String(p.verdict?.summary || '').slice(0, 140)}），请认领核验结论并给出差异预演与合入建议。`
+            : `Verification passed (${String(p.verdict?.summary || '').slice(0, 140)}); claim the verdict and propose landing.`;
         } else if (p.event === 'verdict:rejected') {
-          sentence = `Verification rejected: ${String(p.verdict?.summary || '').slice(0, 160)}`;
+          sentence = isZh
+            ? `独立核验未通过：${String(p.verdict?.summary || '').slice(0, 160)}`
+            : `Verification rejected: ${String(p.verdict?.summary || '').slice(0, 160)}`;
         } else if (p.event === 'report:ready') {
-          sentence = `Completed: ${String(p.headline || p.summary || '').slice(0, 160)}`;
+          sentence = isZh
+            ? `已完成：${String(p.headline || p.summary || '').slice(0, 160)}`
+            : `Completed: ${String(p.headline || p.summary || '').slice(0, 160)}`;
         } else if (p.event === 'stalled') {
-          sentence = `Stalled (${String(p.reason || 'no recent progress')}); inspect the thread or retry.`;
+          sentence = isZh
+            ? `进展停滞（${String(p.reason || '近期无活动')}），建议查看线程或发起重试。`
+            : `Stalled (${String(p.reason || 'no recent progress')}); inspect the thread or retry.`;
+        } else if (p.event === 'base_outdated') {
+          sentence = isZh
+            ? `目标分支已更新导致文件冲突（${String(p.summary || '')}），建议通知该任务变基复测。`
+            : `Target branch updated with conflicts (${String(p.summary || '')}); rebase recommended.`;
         } else {
-          sentence = String(p.summary || p.reason || p.event || 'Status updated').slice(0, 180);
+          sentence = String(p.summary || p.reason || p.event || (isZh ? '状态已更新' : 'Status updated')).slice(0, 180);
         }
         lines.push(`${idx + 1}. ${name} (${eff.taskId || space.id}): ${sentence}`);
       });
       if (openRunning > 0) {
-        lines.push(`${openRunning} other task(s) are still progressing in the background.`);
+        lines.push(
+          isZh
+            ? `另有 ${openRunning} 个后台任务仍在推进中。`
+            : `${openRunning} other task(s) are still progressing in the background.`,
+        );
       }
       lines.push(
         '',
-        'Summarize the actionable outcomes and needed decisions concisely in the user\'s preferred language (lead with the conclusion, avoid raw internal enums or log dumps). If verification passed, call butler_verdict_claim before offering diff preview and landing.',
+        isZh
+          ? '请用像同事当面同步一样简洁通俗的中文，第一句直接给出结论或需要用户拍板的事项，不要照搬原始内部状态名。如果独立核验已通过，先调用 butler_verdict_claim 再给出预演合入建议。'
+          : "Summarize the actionable outcomes and needed decisions concisely in the user's preferred language (lead with the conclusion, avoid raw internal enums or log dumps). If verification passed, call butler_verdict_claim before offering diff preview and landing.",
       );
 
       await this.host.sendMessage(space.mainConversationId, lines.join('\n'), {
-        title: `Butler Update (${items.length})`,
-        asUser: this.useAsUser,
+        title: isZh ? `Butler 动态（${items.length}）` : `Butler Update (${items.length})`,
+        asUser: false,
         projectId: space.projectId || undefined,
       });
 

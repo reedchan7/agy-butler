@@ -590,4 +590,280 @@ describe('ButlerEngine core invariants', () => {
       engine.close();
     }
   });
+
+  it('invalidates finished conflicting siblings on land, dispatches one-click rebase, and supports archive/restore Space', () => {
+    const dataDir = makeTmpDir();
+    const repoDir = makeTmpDir();
+    initGitRepo(repoDir);
+    const engine = new ButlerEngine(dataDir);
+    try {
+      const space = engine.createSpace({ name: '并行协作空间', folders: [repoDir], mainConversationId: 'conv-main-p' });
+      const tA = engine.dispatchTask({ spaceId: space.id, title: '任务 A', goal: 'Edit shared', writeScopes: ['shared.txt'] });
+      const tB = engine.dispatchTask({ spaceId: space.id, title: '任务 B', goal: 'Also edit shared', writeScopes: ['shared.txt'] });
+      assert.ok(tA.run && tB.run);
+      engine.markRunStarted(tA.run.id, 'conv-a');
+      engine.markRunStarted(tB.run.id, 'conv-b');
+
+      // Both commit conflicting changes and finish into awaiting_review
+      writeFileSync(join(tA.task.worktreePath, 'shared.txt'), 'change-from-A\nline-2\n');
+      execFileSync('git', ['add', 'shared.txt'], { cwd: tA.task.worktreePath, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'A edit'], { cwd: tA.task.worktreePath, stdio: 'pipe' });
+      engine.recordWorkerReport({ taskId: tA.task.id, runId: tA.run.id, status: 'ready', summary: 'A ready' });
+
+      writeFileSync(join(tB.task.worktreePath, 'shared.txt'), 'change-from-B\nline-2\n');
+      execFileSync('git', ['add', 'shared.txt'], { cwd: tB.task.worktreePath, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'B edit'], { cwd: tB.task.worktreePath, stdio: 'pipe' });
+      engine.recordWorkerReport({ taskId: tB.task.id, runId: tB.run.id, status: 'ready', summary: 'B ready' });
+
+      // Land A -> immediately detects B (which is awaiting_review!) now conflicts!
+      const landedA = engine.landTask(tA.task.id, { action: 'merge', targetRef: 'main' });
+      assert.equal(landedA.ok, true);
+      assert.equal(landedA.action, 'merge');
+      assert.equal(landedA.invalidatedSiblings.length, 1);
+      assert.equal(landedA.invalidatedSiblings[0].taskId, tB.task.id);
+      assert.ok(landedA.invalidatedSiblings[0].conflictFiles.includes('shared.txt'));
+      assert.ok(engine.getTaskEvents(tB.task.id).some((e) => e.kind === 'base_outdated'));
+
+      // One-click requestTaskRebase wakes B with gen-2 run and clear rebase instructions
+      const rebased = engine.requestTaskRebase(tB.task.id);
+      assert.equal(rebased.task.stage, 'queued');
+      assert.equal(rebased.task.latestRun?.generation, 2);
+      assert.ok(rebased.conflictFiles.includes('shared.txt'));
+
+      // Archive Space pauses, hides from default listSpaces AND global overview counts, blocks dispatch/merge, and restores cleanly (unpaused!)
+      const archived = engine.archiveSpace(space.id);
+      assert.ok(archived.space.archivedAtMs);
+      assert.ok(archived.space.pausedAtMs);
+      assert.equal(engine.listSpaces({ includeArchived: false }).length, 0);
+      assert.equal(engine.listSpaces({ includeArchived: true }).length, 1);
+      assert.equal(engine.getOverview().counts.needsMe, 0);
+      assert.equal(engine.getOverview().counts.activeThreads, 0);
+      assert.throws(() => engine.dispatchTask({ spaceId: space.id, title: 'Blocked', goal: 'Should fail' }), /archived Space/i);
+      assert.throws(() => engine.landTask(tB.task.id, { action: 'merge' }), /archived/i);
+
+      const restored = engine.restoreSpace(space.id);
+      assert.equal(restored.archivedAtMs, null);
+      assert.equal(restored.pausedAtMs, null);
+      assert.equal(engine.listSpaces({ includeArchived: false }).length, 1);
+    } finally {
+      engine.close();
+    }
+  });
+
+  it('computes post-rebase diff via merge-base, fast-forwards dependency-gated worktrees, and rejects stale verifier verdicts', () => {
+    const dataDir = makeTmpDir();
+    const repoDir = makeTmpDir();
+    initGitRepo(repoDir);
+    const engine = new ButlerEngine(dataDir);
+    try {
+      const space = engine.createSpace({ name: '变基与依赖空间', folders: [repoDir], mainConversationId: 'conv-main-dep' });
+      const tA = engine.dispatchTask({ spaceId: space.id, title: '上游 A', goal: 'Add a.txt', writeScopes: ['a.txt'] });
+      const tB = engine.dispatchTask({ spaceId: space.id, title: '并行 B', goal: 'Add b.txt', writeScopes: ['b.txt'] });
+      const tC = engine.dispatchTask({
+        spaceId: space.id,
+        title: '下游 C',
+        goal: 'Depend on A',
+        dependsOn: [tA.task.id],
+        requireVerdict: true,
+      });
+      assert.ok(tA.run && tB.run && tC.run);
+      engine.markRunStarted(tA.run.id, 'conv-dep-a');
+      engine.markRunStarted(tB.run.id, 'conv-dep-b');
+
+      // A commits a.txt and lands onto main
+      writeFileSync(join(tA.task.worktreePath, 'a.txt'), 'from-A\n');
+      execFileSync('git', ['add', 'a.txt'], { cwd: tA.task.worktreePath, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add a.txt'], { cwd: tA.task.worktreePath, stdio: 'pipe' });
+      engine.recordWorkerReport({ taskId: tA.task.id, runId: tA.run.id, status: 'ready', summary: 'A done' });
+      const landA = engine.landTask(tA.task.id, { action: 'merge', targetRef: 'main' });
+      assert.equal(landA.ok, true);
+
+      // B commits b.txt and rebases onto updated main (which now contains a.txt)
+      writeFileSync(join(tB.task.worktreePath, 'b.txt'), 'from-B\n');
+      execFileSync('git', ['add', 'b.txt'], { cwd: tB.task.worktreePath, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add b.txt'], { cwd: tB.task.worktreePath, stdio: 'pipe' });
+      execFileSync('git', ['rebase', 'main'], { cwd: tB.task.worktreePath, stdio: 'pipe' });
+
+      // Post-rebase diff & worker report must ONLY attribute b.txt to B (NOT A's a.txt!)
+      const diffB = engine.getTaskDiff(tB.task.id);
+      assert.equal(diffB.ok, true);
+      if (diffB.ok) {
+        assert.deepEqual(
+          diffB.changedFiles.map((f) => f.path),
+          ['b.txt'],
+        );
+      }
+      const repB = engine.recordWorkerReport({ taskId: tB.task.id, runId: tB.run.id, status: 'ready', summary: 'B rebased' });
+      assert.equal(repB.completionAccepted, true);
+      assert.deepEqual(repB.task.touchedFiles, ['b.txt']);
+
+      // Dependency-gated C fast-forwards its untouched worktree to main before launch and sees a.txt!
+      const ff = engine.refreshUntouchedWorktreeBase(tC.task.id);
+      assert.equal(ff.updated, true);
+      assert.equal(existsSync(join(tC.task.worktreePath, 'a.txt')), true);
+
+      // Custom explicit baseRef (release/1.2) MUST NOT be overwritten to main by refreshUntouchedWorktreeBase!
+      execFileSync('git', ['branch', 'release/1.2', 'HEAD~1'], { cwd: repoDir, stdio: 'pipe' });
+      const tRel = engine.dispatchTask({
+        spaceId: space.id,
+        title: '发布分支任务',
+        goal: 'Hotfix on release/1.2',
+        baseRef: 'release/1.2',
+      });
+      const relHeadBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tRel.task.worktreePath, encoding: 'utf8' }).trim();
+      const ffRel = engine.refreshUntouchedWorktreeBase(tRel.task.id);
+      assert.equal(ffRel.updated, false);
+      const relHeadAfter = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tRel.task.worktreePath, encoding: 'utf8' }).trim();
+      assert.equal(relHeadAfter, relHeadBefore);
+
+      // Stale Verifier verdict rejected after sendToTask supersedes the active verifier run
+      engine.markRunStarted(tC.run.id, 'conv-dep-c');
+      writeFileSync(join(tC.task.worktreePath, 'c.txt'), 'uses-A\n');
+      execFileSync('git', ['add', 'c.txt'], { cwd: tC.task.worktreePath, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Add c.txt'], { cwd: tC.task.worktreePath, stdio: 'pipe' });
+      engine.recordWorkerReport({ taskId: tC.task.id, runId: tC.run.id, status: 'ready', summary: 'C ready' });
+      const vRun = engine.createVerifierRun(tC.task.id);
+      engine.markRunStarted(vRun.id, 'conv-ver-c');
+      engine.sendToTask(tC.task.id, 'Please tweak c.txt', { reason: 'rebase', humanPriority: true });
+      assert.equal(engine.getRun(vRun.id)?.status, 'ended');
+      assert.throws(
+        () => engine.recordVerdict({ taskId: tC.task.id, verdict: 'passed', summary: 'Late stale verdict', verifierRunId: vRun.id }),
+        /STALE_VERIFIER_RUN/,
+      );
+    } finally {
+      engine.close();
+    }
+  });
+
+  it('guards landTask stage/expectedHeadSha, clears landed_sha on retry, protects unlanded branch commits, and prevents restoreSpace routine bursts', () => {
+    const dataDir = makeTmpDir();
+    const repoDir = makeTmpDir();
+    initGitRepo(repoDir);
+    let now = Date.UTC(2026, 2, 1, 9, 0, 0);
+    const engine = new ButlerEngine(dataDir, { now: () => now });
+    try {
+      const space = engine.createSpace({ name: 'Round2Guards', folders: [repoDir] });
+      const d = engine.dispatchTask({ spaceId: space.id, title: 'Feature X', goal: 'Implement X' });
+      assert.ok(d.run);
+      // Queued task cannot merge before worker reports ready
+      assert.throws(() => engine.landTask(d.task.id, { action: 'merge' }), /awaiting_review/);
+
+      // Working task cannot merge either
+      engine.markRunStarted(d.run.id, 'conv-x1');
+      writeFileSync(join(d.task.worktreePath, 'x.txt'), 'v1\n');
+      execFileSync('git', ['add', 'x.txt'], { cwd: d.task.worktreePath, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'v1'], { cwd: d.task.worktreePath, stdio: 'pipe' });
+      assert.throws(() => engine.landTask(d.task.id, { action: 'merge' }), /awaiting_review/);
+
+      // Report ready -> preview exposes headSha -> stale expectedHeadSha is rejected!
+      engine.recordWorkerReport({ taskId: d.task.id, runId: d.run.id, status: 'ready', summary: 'v1 ready' });
+      const prev1 = engine.landTask(d.task.id, { action: 'preview' });
+      assert.equal(prev1.ok, true);
+      assert.ok(prev1.headSha && prev1.headSha.length >= 7);
+      assert.throws(
+        () => engine.landTask(d.task.id, { action: 'merge', expectedHeadSha: 'deadbeef00000000000000000000000000000000' }),
+        /Branch HEAD changed since diff preview/,
+      );
+
+      // Landing with matching expectedHeadSha succeeds (keep worktree once to test real Git landed check)
+      const land1 = engine.landTask(d.task.id, {
+        action: 'merge',
+        expectedHeadSha: prev1.headSha,
+        cleanupWorktree: false,
+      });
+      assert.equal(land1.ok, true);
+      const wtPath = d.task.worktreePath;
+
+      // Adding a new unlanded commit after landing makes inspectSafety refuse unsafe release even if landedSha is passed!
+      writeFileSync(join(wtPath, 'x2.txt'), 'v2-unlanded\n');
+      execFileSync('git', ['add', 'x2.txt'], { cwd: wtPath, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'v2 unlanded'], { cwd: wtPath, stdio: 'pipe' });
+      const unsafeRelease = engine.worktrees.release(repoDir, wtPath, {
+        force: false,
+        deleteBranch: true,
+        landedSha: land1.landedSha || '',
+        landedHeadSha: prev1.headSha || '',
+      });
+      assert.equal(unsafeRelease.ok, false);
+      assert.equal(unsafeRelease.refused, true);
+
+      // Retrying an already-landed task clears landed_sha so the second round can cleanly land!
+      const retried = engine.retryTask(d.task.id, { instruction: 'Land v2 fix' });
+      assert.equal(retried.task.landedSha, '');
+      engine.markRunStarted(retried.run.id, 'conv-x1');
+      engine.recordWorkerReport({ taskId: d.task.id, runId: retried.run.id, status: 'ready', summary: 'v2 ready' });
+      const prev2 = engine.landTask(d.task.id, { action: 'preview' });
+      const land2 = engine.landTask(d.task.id, {
+        action: 'merge',
+        expectedHeadSha: prev2.headSha,
+        cleanupWorktree: true,
+      });
+      assert.equal(land2.ok, true);
+      assert.match(readFileSync(join(repoDir, 'x2.txt'), 'utf8'), /v2-unlanded/);
+
+      // resolveLedgerEntry throws loudly on unknown ID
+      assert.throws(() => engine.resolveLedgerEntry('led_missing_id'), /Ledger entry not found/);
+
+      // restoreSpace recalculates routines just like unpause (no retroactive burst-fire!)
+      const oneShot = engine.createRoutine({
+        spaceId: space.id,
+        name: 'ArchiveExpiredOneShot',
+        prompt: 'Should not burst',
+        runOnceAtMs: now + 60_000,
+      });
+      const rec = engine.createRoutine({
+        spaceId: space.id,
+        name: 'ArchiveHourly',
+        prompt: 'Hourly',
+        cronExpr: '0 * * * *',
+        timezone: 'UTC',
+      });
+      engine.archiveSpace(space.id);
+      now += 3 * 60 * 60 * 1000;
+      engine.restoreSpace(space.id);
+      assert.equal(engine.collectDueRoutines().length, 0);
+      const afterRoutines = engine.listRoutines(space.id);
+      assert.equal(afterRoutines.find((r) => r.id === oneShot.id)?.enabled, false);
+      assert.equal(afterRoutines.find((r) => r.id === oneShot.id)?.endedReason, 'auto_disabled_paused_expired');
+      assert.ok((afterRoutines.find((r) => r.id === rec.id)?.nextRunAtMs || 0) > now);
+
+      // P1-2: >1.2 MiB diff must NOT overflow git maxBuffer or downgrade to light — must escalate to heavy & trigger Verifier!
+      const dBig = engine.dispatchTask({ spaceId: space.id, title: 'Large Diff', goal: 'Generate >1.2MiB fixture' });
+      assert.ok(dBig.run);
+      engine.markRunStarted(dBig.run.id, 'conv-big-diff');
+      writeFileSync(join(dBig.task.worktreePath, 'big.txt'), 'A'.repeat(1_300_000) + '\n');
+      execFileSync('git', ['add', 'big.txt'], { cwd: dBig.task.worktreePath, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'add 1.3MB fixture'], { cwd: dBig.task.worktreePath, stdio: 'pipe' });
+      const bigRep = engine.recordWorkerReport({ taskId: dBig.task.id, runId: dBig.run.id, status: 'ready', summary: 'Added large fixture' });
+      assert.equal(bigRep.completionAccepted, true);
+      assert.equal(bigRep.reviewTier, 'heavy');
+      assert.equal(bigRep.shouldTriggerVerifier, true);
+      assert.equal(bigRep.task.verdictStatus, 'pending');
+
+      // P2-8 + Astra P2: retryTask fails loudly if missing worktree cannot be recreated (deleted baseRef OR removed last trusted folder)
+      execFileSync('git', ['branch', 'temp-gone', 'main'], { cwd: repoDir, stdio: 'pipe' });
+      const dGone = engine.dispatchTask({ spaceId: space.id, title: 'GoneBase', goal: 'Test', baseRef: 'temp-gone' });
+      engine.worktrees.release(repoDir, dGone.task.worktreePath, { force: true, deleteBranch: true });
+      execFileSync('git', ['branch', '-D', 'temp-gone'], { cwd: repoDir, stdio: 'pipe' });
+      assert.throws(() => engine.retryTask(dGone.task.id, { instruction: 'Retry' }), /Failed to recreate isolated worktree/);
+
+      // Opus P1: Ended verifier while verdictStatus=pending surfaces in needsMe and can be retriggered cleanly
+      const vRunStopped = engine.createVerifierRun(dBig.task.id);
+      engine.markRunStarted(vRunStopped.id, 'conv-v-stopped');
+      engine.markRunEnded(vRunStopped.id, 'stopped:CANCELLED');
+      const ovStopped = engine.getOverview({ spaceId: space.id });
+      assert.ok(ovStopped.needsMe.some((t) => t.id === dBig.task.id), 'Task with ended verifier must appear in needsMe');
+      engine.retriggerVerifier(dBig.task.id);
+      const vEffects = engine.db
+        .prepare("SELECT COUNT(*) AS c FROM effects WHERE task_id = ? AND kind = 'run_verifier' AND status = 'pending'")
+        .get(dBig.task.id) as { c: number };
+      assert.ok(vEffects.c >= 1);
+
+      // Astra P2: Removing the last verified folder then retrying a cleaned-up worktree task fails loudly
+      engine.removeSpaceFolder(space.id, repoDir);
+      assert.throws(() => engine.retryTask(dGone.task.id, { instruction: 'Retry without folder' }), /no verified repository folder/);
+    } finally {
+      engine.close();
+    }
+  });
 });

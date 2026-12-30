@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { existsSync, rmSync, statSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { computeNextCronMs, validateTimezone } from './cron.ts';
 import { SpaceTrustSigner } from './crypto-trust.ts';
 import { classifyReviewTier, evaluateDoneWhen, hasMachineDoneWhenChecks, validateAndNormalizeDoneWhen } from './done-checks.ts';
@@ -52,6 +52,18 @@ export const MODEL_PRESETS: Record<ModelPreset, { coordinator: ModelTier; worker
   ultimate: { coordinator: 'pro', worker: 'pro', verifier: 'pro' },
 };
 
+export function resolveSpaceModels(space: Pick<Space, 'modelPreset' | 'coordinatorModel' | 'workerModel'> | null | undefined): {
+  coordinator: string;
+  worker: string;
+  verifier: string;
+} {
+  const preset = MODEL_PRESETS[space?.modelPreset || 'balanced'] || MODEL_PRESETS.balanced;
+  const coordinator = String(space?.coordinatorModel || '').trim() || preset.coordinator;
+  const worker = String(space?.workerModel || '').trim() || preset.worker;
+  const verifier = String(space?.coordinatorModel || '').trim() || preset.verifier;
+  return { coordinator, worker, verifier };
+}
+
 export const STALL_IDLE_MS = 10 * 60 * 1000;
 export const LEDGER_CLOSED_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 export const MAX_DONE_CHECK_AUTO_RETRIES = 2;
@@ -89,6 +101,9 @@ function taskNeedsHumanAttention(t: Task): boolean {
   if (t.latestRun?.stallReason) return true;
   if (t.stage === 'needs_approval' || t.stage === 'needs_answer' || t.stage === 'blocked_failed') return true;
   if (t.stage === 'awaiting_review' && t.verdictStatus !== 'pending') return true;
+  if (t.stage === 'awaiting_review' && t.verdictStatus === 'pending' && t.latestVerifierRun?.status === 'ended') {
+    return true;
+  }
   return false;
 }
 
@@ -191,6 +206,8 @@ export class ButlerEngine {
     folders = [],
     policyMode = 'manual',
     modelPreset = 'balanced',
+    coordinatorModel = '',
+    workerModel = '',
     maxWorkers = 6,
     verdictGateEnabled = false,
     defaultBaseRef = '',
@@ -205,6 +222,8 @@ export class ButlerEngine {
     folders?: string[];
     policyMode?: PolicyMode;
     modelPreset?: ModelPreset;
+    coordinatorModel?: string;
+    workerModel?: string;
     maxWorkers?: number;
     verdictGateEnabled?: boolean;
     defaultBaseRef?: string;
@@ -228,10 +247,10 @@ export class ButlerEngine {
         .prepare(
           `INSERT INTO spaces(
             id, name, description, instructions, project_id, main_conversation_id,
-            policy_mode, model_preset, max_workers, verdict_gate_enabled,
+            policy_mode, model_preset, coordinator_model, worker_model, max_workers, verdict_gate_enabled,
             default_base_ref, worktree_setup_cmd, worktree_copy_files_json,
             created_at_ms, updated_at_ms
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -242,6 +261,8 @@ export class ButlerEngine {
           String(mainConversationId || ''),
           policyMode,
           modelPreset,
+          String(coordinatorModel || '').trim(),
+          String(workerModel || '').trim(),
           workers,
           verdictGateEnabled ? 1 : 0,
           String(defaultBaseRef || ''),
@@ -345,6 +366,10 @@ export class ButlerEngine {
         patch.modelPreset && MODEL_PRESETS[patch.modelPreset as ModelPreset]
           ? (patch.modelPreset as ModelPreset)
           : existing.modelPreset,
+      coordinatorModel:
+        patch.coordinatorModel !== undefined ? String(patch.coordinatorModel || '').trim() : existing.coordinatorModel,
+      workerModel:
+        patch.workerModel !== undefined ? String(patch.workerModel || '').trim() : existing.workerModel,
       maxWorkers:
         patch.maxWorkers !== undefined
           ? Math.min(Math.max(Number(patch.maxWorkers) || existing.maxWorkers, 1), 20)
@@ -362,7 +387,7 @@ export class ButlerEngine {
         .prepare(
           `UPDATE spaces SET
             name = ?, description = ?, instructions = ?, project_id = ?, main_conversation_id = ?,
-            policy_mode = ?, model_preset = ?, max_workers = ?, muted_kinds_json = ?,
+            policy_mode = ?, model_preset = ?, coordinator_model = ?, worker_model = ?, max_workers = ?, muted_kinds_json = ?,
             verdict_gate_enabled = ?, default_base_ref = ?, worktree_setup_cmd = ?,
             worktree_copy_files_json = ?, updated_at_ms = ?
            WHERE id = ?`,
@@ -375,6 +400,8 @@ export class ButlerEngine {
           next.mainConversationId,
           next.policyMode,
           next.modelPreset,
+          next.coordinatorModel,
+          next.workerModel,
           next.maxWorkers,
           JSON.stringify(next.mutedKinds),
           next.verdictGateEnabled ? 1 : 0,
@@ -418,6 +445,212 @@ export class ButlerEngine {
       this.db.prepare('UPDATE spaces SET updated_at_ms = ? WHERE id = ?').run(ts, spaceId);
     });
     return this.getSpace(spaceId)!;
+  }
+
+  archiveSpace(
+    spaceId: string,
+    { stopActiveWorkers = true }: { stopActiveWorkers?: boolean } = {},
+  ): { space: Space; stoppedWorkers: number } {
+    const space = this.getSpace(spaceId);
+    if (!space) throw new Error(`Space not found: ${spaceId}`);
+    if (space.archivedAtMs) return { space, stoppedWorkers: 0 };
+
+    const ts = this.now();
+    let stoppedWorkers = 0;
+    this.store.atomic(() => {
+      this.db
+        .prepare('UPDATE spaces SET archived_at_ms = ?, paused_at_ms = COALESCE(paused_at_ms, ?), updated_at_ms = ? WHERE id = ?')
+        .run(ts, ts, ts, spaceId);
+      if (stopActiveWorkers) {
+        const running = this.db
+          .prepare("SELECT * FROM runs WHERE space_id = ? AND status = 'running' AND conversation_id != ''")
+          .all(spaceId) as Row[];
+        for (const r of running) {
+          this.enqueueEffect({
+            kind: 'stop_worker',
+            dedupeKey: `stop:archive:${r.id}:${ts}`,
+            spaceId,
+            taskId: r.task_id,
+            priority: 95,
+            payload: {
+              runId: r.id,
+              taskId: r.task_id,
+              conversationId: r.conversation_id,
+              reason: `Space "${space.name}" was archived.`,
+            },
+          });
+          stoppedWorkers++;
+        }
+      }
+    });
+    return { space: this.getSpace(spaceId)!, stoppedWorkers };
+  }
+
+  #resumeSpaceRoutinesInTx(spaceId: string, ts: number): string[] {
+    const expiredOneShots: string[] = [];
+    const staleOneShots = this.db
+      .prepare(
+        `SELECT * FROM routines
+         WHERE space_id = ? AND enabled = 1 AND run_once_at_ms IS NOT NULL AND run_once_at_ms <= ?`,
+      )
+      .all(spaceId, ts) as Row[];
+
+    for (const r of staleOneShots) {
+      this.db
+        .prepare(
+          `UPDATE routines SET enabled = 0, ended_reason = 'auto_disabled_paused_expired',
+           next_run_at_ms = NULL, passed_in_pause_at_ms = ?, updated_at_ms = ? WHERE id = ?`,
+        )
+        .run(ts, ts, r.id);
+      expiredOneShots.push(String(r.id));
+    }
+    const recurring = this.db
+      .prepare(`SELECT * FROM routines WHERE space_id = ? AND enabled = 1 AND cron_expr != ''`)
+      .all(spaceId) as Row[];
+    for (const r of recurring) {
+      const nextMs = computeNextCronMs(r.cron_expr, r.timezone || 'UTC', ts);
+      this.db.prepare('UPDATE routines SET next_run_at_ms = ?, updated_at_ms = ? WHERE id = ?').run(nextMs, ts, r.id);
+    }
+    return expiredOneShots;
+  }
+
+  revokeConversation(conversationId: string, reason = 'Conversation revoked'): void {
+    const cid = String(conversationId || '').trim();
+    if (!cid) return;
+    const ts = this.now();
+    this.store.atomic(() => {
+      this.db.prepare('DELETE FROM revoked_conversations WHERE revoked_at_ms < ?').run(ts - 7 * 86400 * 1000);
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO revoked_conversations(conversation_id, reason, revoked_at_ms)
+           VALUES (?, ?, ?)`,
+        )
+        .run(cid, String(reason || 'Conversation revoked'), ts);
+    });
+  }
+
+  restoreSpace(spaceId: string): Space {
+    const space = this.getSpace(spaceId);
+    if (!space) throw new Error(`Space not found: ${spaceId}`);
+    if (!space.archivedAtMs) return space;
+    if (space.mainConversationId) {
+      this.#assertMainConversationAvailable(space.mainConversationId, spaceId);
+    }
+    const ts = this.now();
+    this.store.atomic(() => {
+      this.#resumeSpaceRoutinesInTx(spaceId, ts);
+      this.db
+        .prepare('UPDATE spaces SET archived_at_ms = NULL, paused_at_ms = NULL, updated_at_ms = ? WHERE id = ?')
+        .run(ts, spaceId);
+    });
+    return this.getSpace(spaceId)!;
+  }
+
+  deleteSpace(spaceId: string): {
+    deleted: boolean;
+    spaceId: string;
+    stoppedWorkers: number;
+    runningConversationIds: string[];
+    runConversationIds: string[];
+    allConversationIds: string[];
+    releasedWorktrees: string[];
+    skippedWorktrees: string[];
+  } {
+    const space = this.getSpace(spaceId);
+    if (!space) throw new Error(`Space not found: ${spaceId}`);
+    const ts = this.now();
+    const runningConversationIds: string[] = [];
+    const runConvSet = new Set<string>();
+    const allConvSet = new Set<string>();
+    if (space.mainConversationId) allConvSet.add(space.mainConversationId);
+    const worktreeTargets: Array<{ path: string; landedSha: string; landedHeadSha: string }> = [];
+
+    this.store.atomic(() => {
+      const allRuns = this.db
+        .prepare("SELECT status, conversation_id FROM runs WHERE space_id = ? AND conversation_id != ''")
+        .all(spaceId) as Row[];
+      for (const r of allRuns) {
+        const cid = String(r.conversation_id || '');
+        if (!cid) continue;
+        runConvSet.add(cid);
+        allConvSet.add(cid);
+        if (r.status === 'running' || r.status === 'waiting_approval' || r.status === 'waiting_answer') {
+          runningConversationIds.push(cid);
+        }
+      }
+      const taskRows = this.db
+        .prepare("SELECT worktree_path, landed_sha, head_sha FROM tasks WHERE space_id = ? AND worktree_path != ''")
+        .all(spaceId) as Row[];
+      for (const t of taskRows) {
+        const p = String(t.worktree_path || '');
+        if (p && p !== space.verifiedPrimaryFolder) {
+          worktreeTargets.push({
+            path: p,
+            landedSha: String(t.landed_sha || ''),
+            landedHeadSha: String(t.head_sha || ''),
+          });
+        }
+      }
+
+      // Record durable stop-fence tombstones for worker/verifier conversations BEFORE dropping
+      // space/run rows so active workers cannot lose hook guardrails while still running.
+      // Never revoke space.mainConversationId so a user's bound IDE chat stays usable after deletion.
+      this.db.prepare('DELETE FROM revoked_conversations WHERE revoked_at_ms < ?').run(ts - 7 * 86400 * 1000);
+      const revokeStmt = this.db.prepare(
+        `INSERT OR REPLACE INTO revoked_conversations(conversation_id, reason, revoked_at_ms)
+         VALUES (?, ?, ?)`,
+      );
+      const revokeReason = `Project Space "${space.name}" (${spaceId}) was deleted.`;
+      for (const cid of runConvSet) {
+        revokeStmt.run(cid, revokeReason, ts);
+      }
+
+      try {
+        this.db.prepare('DELETE FROM memory_fts WHERE space_id = ?').run(spaceId);
+      } catch {
+        // FTS virtual table may not exist on read-only/legacy fixtures
+      }
+      this.db.prepare('DELETE FROM effects WHERE space_id = ?').run(spaceId);
+      this.db.prepare('DELETE FROM spaces WHERE id = ?').run(spaceId);
+    });
+
+    const releasedWorktrees: string[] = [];
+    const skippedWorktrees: string[] = [];
+    if (space.verifiedPrimaryFolder) {
+      const seenWt = new Set<string>();
+      for (const wt of worktreeTargets) {
+        if (seenWt.has(wt.path)) continue;
+        seenWt.add(wt.path);
+        try {
+          const res = this.worktrees.release(space.verifiedPrimaryFolder, wt.path, {
+            force: false,
+            deleteBranch: Boolean(wt.landedSha),
+            landedSha: wt.landedSha,
+            landedHeadSha: wt.landedHeadSha,
+          });
+          if (res.ok) releasedWorktrees.push(wt.path);
+          else skippedWorktrees.push(wt.path);
+        } catch {
+          skippedWorktrees.push(wt.path);
+        }
+      }
+    }
+
+    try {
+      rmSync(join(this.dataDir, 'spaces', spaceId), { recursive: true, force: true });
+    } catch {
+      // non-fatal
+    }
+    return {
+      deleted: true,
+      spaceId,
+      stoppedWorkers: runningConversationIds.length,
+      runningConversationIds,
+      runConversationIds: [...runConvSet],
+      allConversationIds: [...allConvSet],
+      releasedWorktrees,
+      skippedWorktrees,
+    };
   }
 
   setSpacePaused(
@@ -466,29 +699,7 @@ export class ButlerEngine {
           }
         }
       } else {
-        const staleOneShots = this.db
-          .prepare(
-            `SELECT * FROM routines
-             WHERE space_id = ? AND enabled = 1 AND run_once_at_ms IS NOT NULL AND run_once_at_ms <= ?`,
-          )
-          .all(spaceId, ts) as Row[];
-
-        for (const r of staleOneShots) {
-          this.db
-            .prepare(
-              `UPDATE routines SET enabled = 0, ended_reason = 'auto_disabled_paused_expired',
-               next_run_at_ms = NULL, passed_in_pause_at_ms = ?, updated_at_ms = ? WHERE id = ?`,
-            )
-            .run(ts, ts, r.id);
-          expiredOneShots.push(r.id);
-        }
-        const recurring = this.db
-          .prepare(`SELECT * FROM routines WHERE space_id = ? AND enabled = 1 AND cron_expr != ''`)
-          .all(spaceId) as Row[];
-        for (const r of recurring) {
-          const nextMs = computeNextCronMs(r.cron_expr, r.timezone || 'UTC', ts);
-          this.db.prepare('UPDATE routines SET next_run_at_ms = ?, updated_at_ms = ? WHERE id = ?').run(nextMs, ts, r.id);
-        }
+        expiredOneShots.push(...this.#resumeSpaceRoutinesInTx(spaceId, ts));
         this.db.prepare('UPDATE spaces SET paused_at_ms = NULL, updated_at_ms = ? WHERE id = ?').run(ts, spaceId);
       }
     });
@@ -515,6 +726,8 @@ export class ButlerEngine {
       mainConversationId: String(row.main_conversation_id),
       policyMode: row.policy_mode as PolicyMode,
       modelPreset: row.model_preset as ModelPreset,
+      coordinatorModel: String(row.coordinator_model || ''),
+      workerModel: String(row.worker_model || ''),
       maxWorkers: Number(row.max_workers),
       mutedKinds: parseJsonSafe<string[]>(row.muted_kinds_json, ['thread_replies', 'member_messages']),
       verdictGateEnabled: Boolean(row.verdict_gate_enabled),
@@ -596,6 +809,7 @@ export class ButlerEngine {
     slug: explicitSlug = '',
     track = 'thread',
     modelTier,
+    modelId = '',
     priority = 0,
     doneWhen = [],
     requireVerdict,
@@ -615,6 +829,7 @@ export class ButlerEngine {
     slug?: string;
     track?: TaskTrack;
     modelTier?: ModelTier;
+    modelId?: string;
     priority?: number;
     doneWhen?: DoneWhenItem[];
     requireVerdict?: boolean;
@@ -629,6 +844,9 @@ export class ButlerEngine {
   }) {
     const space = this.getSpace(spaceId);
     if (!space) throw new Error(`Space not found: ${spaceId}`);
+    if (space.archivedAtMs) {
+      throw new Error(`Cannot dispatch tasks into archived Space "${space.name}" (${spaceId}). Restore the Space first.`);
+    }
     const cleanTitle = String(title || '').trim();
     const cleanGoal = String(goal || '').trim();
     if (!cleanTitle || !cleanGoal) throw new Error('Task title and goal are required.');
@@ -644,6 +862,8 @@ export class ButlerEngine {
     const preset = MODEL_PRESETS[space.modelPreset] || MODEL_PRESETS.balanced;
     const effectiveModel: ModelTier =
       modelTier && ['flash_lite', 'flash', 'pro'].includes(modelTier) ? modelTier : preset.worker;
+    const resolvedModelId = String(modelId || '').trim() || space.workerModel || '';
+    const runModel = resolvedModelId || effectiveModel;
     const effectiveVerdict = requireVerdict !== undefined ? Boolean(requireVerdict) : space.verdictGateEnabled;
 
     const resolvedIsolation: IsolationMode =
@@ -780,11 +1000,11 @@ export class ButlerEngine {
         this.db
           .prepare(
             `INSERT INTO tasks(
-              id, space_id, slug, title, goal, scope, track, model_tier, priority, stage,
+              id, space_id, slug, title, goal, scope, track, model_tier, model_id, priority, stage,
               done_when_json, require_verdict, isolation_mode, worktree_path, branch_name,
               base_ref, base_sha, head_sha, target_ref, write_scopes_json, depends_on_json,
               request_id, created_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             taskId,
@@ -795,6 +1015,7 @@ export class ButlerEngine {
             String(scope || ''),
             track,
             effectiveModel,
+            resolvedModelId,
             Number(priority) || 0,
             initialStage,
             JSON.stringify(normalizedDoneWhen),
@@ -827,7 +1048,7 @@ export class ButlerEngine {
             spaceId,
             track,
             String(conversationId || ''),
-            effectiveModel,
+            runModel,
             worktreePath,
             branchName,
             initialRunStatus,
@@ -929,8 +1150,8 @@ export class ButlerEngine {
         ? 'WHERE space_id = ?'
         : "WHERE space_id = ? AND stage != 'ended'"
       : includeEnded
-        ? ''
-        : "WHERE stage != 'ended'";
+        ? 'WHERE space_id IN (SELECT id FROM spaces WHERE archived_at_ms IS NULL)'
+        : "WHERE stage != 'ended' AND space_id IN (SELECT id FROM spaces WHERE archived_at_ms IS NULL)";
     const lim = Math.min(Math.max(Number(limit) || 200, 1), 500);
     const sql = `SELECT * FROM tasks ${where} ORDER BY
       CASE stage
@@ -1246,10 +1467,20 @@ export class ButlerEngine {
     const baseDir = baseDirOverride || run?.worktreePath || task.worktreePath || '';
 
     let gitDiff: Extract<WorktreeDiffResult, { ok: true }> | null = null;
+    let effectiveBaseSha = task.baseSha || '';
     if (status === 'ready' && task.isolationMode === 'worktree' && baseDir && existsSync(baseDir)) {
-      const inspected = this.worktrees.inspectDiff(baseDir, task.baseSha || '');
+      effectiveBaseSha = this.worktrees.resolveEffectiveBaseSha(
+        baseDir,
+        task.targetRef || task.baseRef || '',
+        'HEAD',
+        task.baseSha || '',
+      );
+      const inspected = this.worktrees.inspectDiff(baseDir, effectiveBaseSha);
       if (inspected.ok) {
         gitDiff = inspected;
+        if (effectiveBaseSha && effectiveBaseSha !== task.baseSha) {
+          this.db.prepare('UPDATE tasks SET base_sha = ?, updated_at_ms = ? WHERE id = ?').run(effectiveBaseSha, ts, taskId);
+        }
         if (inspected.dirty && !allowDirty) {
           return {
             completionAccepted: false as const,
@@ -1557,6 +1788,11 @@ export class ButlerEngine {
       if (!vRun || vRun.taskId !== taskId || vRun.role !== 'verifier') {
         throw new Error(`TASK_BINDING_MISMATCH: verifierRunId "${verifierRunId}" does not match task "${taskId}".`);
       }
+      if (vRun.status === 'ended' || task.verdictStatus !== 'pending') {
+        throw new Error(
+          `STALE_VERIFIER_RUN: verifierRunId "${verifierRunId}" is no longer active for task "${taskId}" (task was updated, rebased, or retried).`,
+        );
+      }
     }
 
     let pinnedHeadSha = task.headSha || '';
@@ -1733,7 +1969,13 @@ export class ButlerEngine {
           : 'No active worktree directory is available for this task.',
       };
     }
-    const diff = this.worktrees.inspectDiff(task.worktreePath, task.baseSha || '');
+    const effectiveBaseSha = this.worktrees.resolveEffectiveBaseSha(
+      task.worktreePath,
+      task.targetRef || task.baseRef || '',
+      'HEAD',
+      task.baseSha || '',
+    );
+    const diff = this.worktrees.inspectDiff(task.worktreePath, effectiveBaseSha);
     const overlaps = diff.ok ? this.findScopeOverlaps(task.spaceId, diff.changedFiles.map((f) => f.path), taskId) : [];
     return {
       ...diff,
@@ -1754,7 +1996,15 @@ export class ButlerEngine {
       targetRef = '',
       commitMessage = '',
       cleanupWorktree = true,
-    }: { action?: 'preview' | 'merge'; strategy?: 'squash' | 'merge'; targetRef?: string; commitMessage?: string; cleanupWorktree?: boolean } = {},
+      expectedHeadSha = '',
+    }: {
+      action?: 'preview' | 'merge';
+      strategy?: 'squash' | 'merge';
+      targetRef?: string;
+      commitMessage?: string;
+      cleanupWorktree?: boolean;
+      expectedHeadSha?: string;
+    } = {},
   ) {
     const task = this.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -1768,9 +2018,13 @@ export class ButlerEngine {
     const effectiveTarget = targetRef || task.targetRef || task.baseRef || 'main';
 
     if (action === 'preview') {
+      const effectiveBaseSha =
+        task.worktreePath && existsSync(task.worktreePath)
+          ? this.worktrees.resolveEffectiveBaseSha(task.worktreePath, effectiveTarget, 'HEAD', task.baseSha || '')
+          : task.baseSha || '';
       const diff =
         task.worktreePath && existsSync(task.worktreePath)
-          ? this.worktrees.inspectDiff(task.worktreePath, task.baseSha || '')
+          ? this.worktrees.inspectDiff(task.worktreePath, effectiveBaseSha)
           : null;
       const mergePreview = this.worktrees.previewMerge(space.verifiedPrimaryFolder, effectiveTarget, task.branchName);
       const overlaps = diff?.ok ? this.findScopeOverlaps(task.spaceId, diff.changedFiles.map((f) => f.path), taskId) : [];
@@ -1780,6 +2034,7 @@ export class ButlerEngine {
         taskId,
         targetRef: effectiveTarget,
         branchName: task.branchName,
+        headSha: diff?.ok ? diff.headSha : mergePreview.ok ? mergePreview.branchSha : '',
         dirty: Boolean(diff?.ok && diff.dirty),
         dirtyFiles: diff?.ok ? diff.dirtyFiles : [],
         changedFiles: diff?.ok ? diff.changedFiles : [],
@@ -1795,12 +2050,20 @@ export class ButlerEngine {
     if (action !== 'merge') {
       throw new Error(`Unsupported land action: ${action} (expected "preview" or "merge").`);
     }
+    if (space.archivedAtMs) {
+      throw new Error(`Cannot land task ${taskId}: Space "${space.name}" is archived. Restore the Space first.`);
+    }
 
     if (task.stage === 'ended') {
       throw new Error(`Cannot land task ${taskId}: task is already ended (${task.outcome || 'ended'}).`);
     }
     if (task.landedSha) {
       throw new Error(`Cannot land task ${taskId}: branch already landed at ${task.landedSha.slice(0, 8)}.`);
+    }
+    if (task.stage !== 'awaiting_review') {
+      throw new Error(
+        `Cannot land task ${taskId}: task stage is "${task.stage}" (must be "awaiting_review" after the worker reports ready).`,
+      );
     }
     if (hasMachineDoneWhenChecks(task.doneWhen) && !task.doneChecksResult) {
       throw new Error('Cannot land task before machine done_when checks have been evaluated and passed.');
@@ -1811,10 +2074,18 @@ export class ButlerEngine {
     if (task.requireVerdict && task.verdictStatus !== 'passed') {
       throw new Error('Cannot land task before independent Verifier verdict passes.');
     }
+    let landedHeadSha = task.headSha || '';
     if (task.worktreePath && existsSync(task.worktreePath)) {
       const safety = this.worktrees.inspectSafety(task.worktreePath);
       if (safety.dirty) {
         throw new Error('Worktree has uncommitted changes; commit cleanly before landing.');
+      }
+      if (safety.headSha) landedHeadSha = safety.headSha;
+      const cleanExpected = String(expectedHeadSha || '').trim();
+      if (cleanExpected && safety.headSha && safety.headSha !== cleanExpected) {
+        throw new Error(
+          `Branch HEAD changed since diff preview (${cleanExpected.slice(0, 8)} -> ${safety.headSha.slice(0, 8)}). Refresh diff before landing.`,
+        );
       }
       if (task.requireVerdict && task.verdictHeadSha && safety.headSha && safety.headSha !== task.verdictHeadSha) {
         throw new Error(
@@ -1841,11 +2112,12 @@ export class ButlerEngine {
       }
       this.db
         .prepare(
-          `UPDATE tasks SET landed_sha = ?, target_ref = ?, stage = 'ended', outcome = 'completed',
+          `UPDATE tasks SET landed_sha = ?, head_sha = CASE WHEN ? != '' THEN ? ELSE head_sha END,
+           target_ref = ?, stage = 'ended', outcome = 'completed',
            ended_at_ms = COALESCE(ended_at_ms, ?), updated_at_ms = ?, revision = revision + 1
            WHERE id = ?`,
         )
-        .run(landed.landedSha || '', effectiveTarget, ts, ts, taskId);
+        .run(landed.landedSha || '', landedHeadSha, landedHeadSha, effectiveTarget, ts, ts, taskId);
       this.db
         .prepare(
           `UPDATE runs SET status = 'ended', holds_slot = 0, uses_human_slot = 0,
@@ -1858,24 +2130,32 @@ export class ButlerEngine {
         task.spaceId,
         'landed',
         `land:${taskId}:${landed.landedSha}`,
-        { targetRef: effectiveTarget, landedSha: landed.landedSha, strategy },
+        { targetRef: effectiveTarget, landedSha: landed.landedSha, headSha: landedHeadSha, strategy },
         ts,
       );
     });
 
     let cleanup = null;
     if (cleanupWorktree && task.worktreePath && task.worktreePath !== space.verifiedPrimaryFolder) {
-      cleanup = this.worktrees.release(space.verifiedPrimaryFolder, task.worktreePath, {
-        force: false,
-        deleteBranch: true,
-        landedSha: landed.landedSha || 'landed',
-      });
+      try {
+        cleanup = this.worktrees.release(space.verifiedPrimaryFolder, task.worktreePath, {
+          force: false,
+          deleteBranch: true,
+          landedSha: landed.landedSha || 'landed',
+          landedHeadSha,
+        });
+      } catch (err) {
+        cleanup = { ok: false, error: (err as Error)?.message || String(err) };
+      }
     }
 
     const overlaps = this.findScopeOverlaps(task.spaceId, [...(task.writeScopes || []), ...(task.touchedFiles || [])], taskId);
+    const invalidatedSiblings: Array<{ taskId: string; title: string; conflictFiles: string[] }> = [];
     for (const ov of overlaps) {
       const ovTask = this.getTask(ov.taskId);
-      if (ovTask?.latestRun?.status === 'running' && ovTask.latestRun.conversationId) {
+      if (!ovTask || ovTask.stage === 'ended') continue;
+
+      if (ovTask.latestRun?.status === 'running' && ovTask.latestRun.conversationId) {
         this.enqueueEffect({
           kind: 'deliver_input',
           dedupeKey: `rebase-hint:${ov.taskId}:${landed.landedSha}`,
@@ -1887,9 +2167,49 @@ export class ButlerEngine {
             conversationId: ovTask.latestRun.conversationId,
             humanPriority: false,
             title: `Target branch ${effectiveTarget} updated`,
-            message: `[Butler Integration Notice] Task "${task.title}" just landed onto ${effectiveTarget} (${String(landed.landedSha).slice(0, 8)}) touching overlapping files (${ov.overlappingPaths.join(', ')}). Rebase or inspect ${effectiveTarget} before finalizing to avoid merge conflicts.`,
+            message: `[Butler Integration Notice] Task "${task.title}" just landed onto ${effectiveTarget} (${String(landed.landedSha).slice(0, 8)}) touching overlapping files (${ov.overlappingPaths.join(', ')}). If you need the latest changes before finalizing, run \`git rebase ${effectiveTarget}\` (not \`git merge\`) inside your worktree and re-run tests.`,
           },
         });
+      } else if (ovTask.branchName) {
+        // Also check already-finished or paused sibling branches immediately via zero-mutation merge-tree
+        const sibPreview = this.worktrees.previewMerge(space.verifiedPrimaryFolder, effectiveTarget, ovTask.branchName);
+        if (sibPreview.ok && !sibPreview.clean) {
+          invalidatedSiblings.push({
+            taskId: ovTask.id,
+            title: ovTask.title,
+            conflictFiles: sibPreview.conflictFiles,
+          });
+          this.store.atomic(() => {
+            this.#appendTaskEvent(
+              ovTask.id,
+              task.spaceId,
+              'base_outdated',
+              `base_outdated:${ovTask.id}:${landed.landedSha}`,
+              {
+                landedByTaskId: task.id,
+                landedByTitle: task.title,
+                targetRef: effectiveTarget,
+                landedSha: landed.landedSha,
+                conflictFiles: sibPreview.conflictFiles,
+              },
+              ts,
+            );
+            this.enqueueEffect({
+              kind: 'relay_to_butler',
+              dedupeKey: `base_outdated:${ovTask.id}:${landed.landedSha}`,
+              spaceId: task.spaceId,
+              taskId: ovTask.id,
+              priority: 75,
+              payload: {
+                spaceId: task.spaceId,
+                taskId: ovTask.id,
+                event: 'base_outdated',
+                summary: `${effectiveTarget} updated by "${task.title}" (${String(landed.landedSha).slice(0, 8)}); conflict on ${sibPreview.conflictFiles.join(', ')}`,
+                conflictFiles: sibPreview.conflictFiles,
+              },
+            });
+          });
+        }
       }
     }
 
@@ -1901,6 +2221,55 @@ export class ButlerEngine {
       targetRef: effectiveTarget,
       cleanup,
       notifiedOverlaps: overlaps,
+      invalidatedSiblings,
+    };
+  }
+
+  /**
+   * Dispatch a focused rebase-and-reverify follow-up to an isolated worktree task whose
+   * branch conflicts with the latest target branch.
+   */
+  requestTaskRebase(taskId: string, { targetRef = '', conflictFiles = [] }: { targetRef?: string; conflictFiles?: string[] } = {}) {
+    const task = this.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (task.stage === 'ended') {
+      throw new Error(`Cannot rebase ended task ${taskId}.`);
+    }
+    if (!task.branchName) {
+      throw new Error(`Task ${taskId} has no isolated Git branch to rebase.`);
+    }
+    const space = this.getSpace(task.spaceId);
+    const effectiveTarget = targetRef || task.targetRef || task.baseRef || 'main';
+
+    let detectedConflicts = Array.isArray(conflictFiles) ? conflictFiles.filter(Boolean) : [];
+    if (detectedConflicts.length === 0 && space?.verifiedPrimaryFolder) {
+      const prev = this.worktrees.previewMerge(space.verifiedPrimaryFolder, effectiveTarget, task.branchName);
+      if (prev.ok && !prev.clean) detectedConflicts = prev.conflictFiles;
+    }
+
+    const conflictNote =
+      detectedConflicts.length > 0
+        ? `Conflicting files: ${detectedConflicts.join(', ')}.`
+        : 'The target branch has advanced since this branch was created.';
+
+    const instruction = [
+      `Rebase branch "${task.branchName}" onto the latest "${effectiveTarget}" inside your assigned worktree ("${task.worktreePath}").`,
+      conflictNote,
+      `Steps: (1) Run \`git rebase ${effectiveTarget}\` and resolve all conflict markers cleanly preserving both changes where appropriate, then continue non-interactively via \`GIT_EDITOR=true git rebase --continue\`; (2) re-run tests and all done_when checks; (3) ensure \`git status\` is clean with your rebased commit(s); (4) call \`butler_worker_report(status="ready")\` with updated headline and verification evidence.`,
+    ].join('\n');
+
+    if (task.latestRun?.conversationId) {
+      return {
+        task: this.sendToTask(taskId, instruction, { reason: 'rebase', humanPriority: true }),
+        targetRef: effectiveTarget,
+        conflictFiles: detectedConflicts,
+      };
+    }
+    const retried = this.retryTask(taskId, { instruction });
+    return {
+      task: retried.task,
+      targetRef: effectiveTarget,
+      conflictFiles: detectedConflicts,
     };
   }
 
@@ -1915,20 +2284,55 @@ export class ButlerEngine {
 
     let worktreePath = task.worktreePath;
     let branchName = task.branchName;
-    if (task.isolationMode === 'worktree' && space?.verifiedPrimaryFolder && (!worktreePath || !existsSync(worktreePath))) {
+    let nextBaseSha = task.baseSha;
+    let nextHeadSha = task.headSha;
+    if (task.isolationMode === 'worktree' && (!worktreePath || !existsSync(worktreePath))) {
+      if (!space?.verifiedPrimaryFolder) {
+        throw new Error(
+          `Cannot retry worktree task ${taskId}: Space has no verified repository folder. Add and verify a trusted folder before retrying.`,
+        );
+      }
       const reacquired = this.worktrees.acquire(space.verifiedPrimaryFolder, task.slug, {
         baseRef: task.baseRef || space.defaultBaseRef || '',
         allowReuse: true,
         copyFiles: space.worktreeCopyFiles,
         setupCommand: space.worktreeSetupCmd,
+        dataDir: this.dataDir,
       });
-      if (reacquired.ok) {
-        worktreePath = reacquired.worktreePath;
-        branchName = reacquired.branchName;
+      if (!reacquired.ok) {
+        throw new Error(
+          `Failed to recreate isolated worktree for retry (${reacquired.reason || 'unknown'}). Ensure base branch "${task.baseRef || space.defaultBaseRef || 'main'}" exists.`,
+        );
+      }
+      worktreePath = reacquired.worktreePath;
+      branchName = reacquired.branchName;
+      if (reacquired.baseSha) {
+        nextBaseSha = reacquired.baseSha;
+        nextHeadSha = reacquired.baseSha;
       }
     }
 
     this.store.atomic(() => {
+      const activeVerifiers = this.db
+        .prepare("SELECT id, conversation_id FROM runs WHERE task_id = ? AND role = 'verifier' AND status != 'ended'")
+        .all(taskId) as Row[];
+      for (const vr of activeVerifiers) {
+        if (vr.conversation_id) {
+          this.enqueueEffect({
+            kind: 'stop_worker',
+            dedupeKey: `stop:retry-verifier:${vr.id}:${ts}`,
+            spaceId: task.spaceId,
+            taskId,
+            priority: 95,
+            payload: {
+              runId: vr.id,
+              taskId,
+              conversationId: vr.conversation_id,
+              reason: `Task "${task.title}" was retried; previous verification is superseded.`,
+            },
+          });
+        }
+      }
       this.db
         .prepare(
           `UPDATE runs SET status = 'ended', holds_slot = 0, uses_human_slot = 0,
@@ -1942,10 +2346,11 @@ export class ButlerEngine {
           `UPDATE tasks SET stage = 'queued', outcome = NULL, ended_at_ms = NULL,
            human_question_json = NULL, verdict_status = NULL, verdict_json = NULL,
            verdict_claimed_at_ms = NULL, verdict_head_sha = '', done_checks_result_json = NULL,
+           landed_sha = '', base_sha = ?, head_sha = ?,
            worktree_path = ?, branch_name = ?,
            updated_at_ms = ?, revision = revision + 1 WHERE id = ?`,
         )
-        .run(worktreePath, branchName, ts, taskId);
+        .run(nextBaseSha, nextHeadSha, worktreePath, branchName, ts, taskId);
 
       this.db
         .prepare(
@@ -2018,6 +2423,35 @@ export class ButlerEngine {
     let targetRunId = prevRun.id;
 
     this.store.atomic(() => {
+      const activeVerifiers = this.db
+        .prepare("SELECT id, conversation_id FROM runs WHERE task_id = ? AND role = 'verifier' AND status != 'ended'")
+        .all(taskId) as Row[];
+      if (activeVerifiers.length > 0) {
+        this.db
+          .prepare(
+            `UPDATE runs SET status = 'ended', holds_slot = 0, uses_human_slot = 0,
+             ended_at_ms = COALESCE(ended_at_ms, ?), updated_at_ms = ?
+             WHERE task_id = ? AND role = 'verifier' AND status != 'ended'`,
+          )
+          .run(ts, ts, taskId);
+        for (const vr of activeVerifiers) {
+          if (vr.conversation_id) {
+            this.enqueueEffect({
+              kind: 'stop_worker',
+              dedupeKey: `stop:send-verifier:${vr.id}:${ts}`,
+              spaceId: task.spaceId,
+              taskId,
+              priority: 95,
+              payload: {
+                runId: vr.id,
+                taskId,
+                conversationId: vr.conversation_id,
+                reason: `Task "${task.title}" received new ${reason} instruction; previous verification is superseded.`,
+              },
+            });
+          }
+        }
+      }
       if (prevRun.status === 'ended') {
         targetRunId = newId('run');
         const nextGen = (prevRun.generation || 1) + 1;
@@ -2050,7 +2484,7 @@ export class ButlerEngine {
           .prepare(
             `UPDATE tasks SET stage = 'queued', verdict_status = NULL, verdict_json = NULL,
              verdict_claimed_at_ms = NULL, verdict_head_sha = '', done_checks_result_json = NULL,
-             updated_at_ms = ?, revision = revision + 1 WHERE id = ?`,
+             landed_sha = '', updated_at_ms = ?, revision = revision + 1 WHERE id = ?`,
           )
           .run(ts, taskId);
       }
@@ -2071,6 +2505,77 @@ export class ButlerEngine {
       });
     });
     return this.getTask(taskId)!;
+  }
+
+  appendQueuedInstruction(taskId: string, message: string): Task {
+    const task = this.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const cleanMsg = String(message || '').trim();
+    if (!cleanMsg) throw new Error('Message cannot be empty.');
+    const ts = this.now();
+
+    let appended = false;
+    this.store.atomic(() => {
+      const pendingLaunch = this.db
+        .prepare(
+          `SELECT id, payload_json FROM effects
+           WHERE task_id = ? AND kind = 'launch_worker' AND status = 'pending'
+           ORDER BY id DESC LIMIT 1`,
+        )
+        .get(taskId) as Row | null;
+      if (!pendingLaunch) return;
+
+      const payload = parseJsonSafe<Record<string, unknown>>(pendingLaunch.payload_json, {});
+      const prevInst = String(payload.retryInstruction || '').trim();
+      payload.retryInstruction = prevInst ? `${prevInst}\n\n${cleanMsg}` : cleanMsg;
+      this.db
+        .prepare('UPDATE effects SET payload_json = ?, updated_at_ms = ? WHERE id = ?')
+        .run(JSON.stringify(payload), ts, pendingLaunch.id);
+      this.db.prepare('UPDATE tasks SET updated_at_ms = ? WHERE id = ?').run(ts, taskId);
+      this.#appendTaskEvent(
+        taskId,
+        task.spaceId,
+        'sent:queued_supplement',
+        null,
+        { message: cleanMsg.slice(0, 500) },
+        ts,
+      );
+      appended = true;
+    });
+
+    if (appended) return this.getTask(taskId)!;
+    return this.retryTask(taskId, { instruction: cleanMsg }).task;
+  }
+
+  refreshUntouchedWorktreeBase(taskId: string): { updated: boolean; baseSha: string } {
+    const task = this.getTask(taskId);
+    if (!task || task.isolationMode !== 'worktree' || !task.worktreePath || !task.baseSha) {
+      return { updated: false, baseSha: task?.baseSha || '' };
+    }
+    const targetRef = task.targetRef || task.baseRef || '';
+    // Preserve custom explicit baseRef when it differs from targetRef (e.g. branching from release/1.2 while targeting main)
+    if (!targetRef || (task.baseRef && task.baseRef !== targetRef)) {
+      return { updated: false, baseSha: task.baseSha };
+    }
+    const ff = this.worktrees.fastForwardUntouchedWorktree(task.worktreePath, task.baseSha, targetRef);
+    if (ff.ok && ff.updated && ff.newBaseSha !== task.baseSha) {
+      const ts = this.now();
+      this.store.atomic(() => {
+        this.db
+          .prepare('UPDATE tasks SET base_sha = ?, updated_at_ms = ?, revision = revision + 1 WHERE id = ?')
+          .run(ff.newBaseSha, ts, taskId);
+        this.#appendTaskEvent(
+          taskId,
+          task.spaceId,
+          'base_fast_forwarded',
+          `ff:${taskId}:${ff.newBaseSha}`,
+          { fromBaseSha: task.baseSha, toBaseSha: ff.newBaseSha, targetRef },
+          ts,
+        );
+      });
+      return { updated: true, baseSha: ff.newBaseSha };
+    }
+    return { updated: false, baseSha: task.baseSha };
   }
 
   markTaskRead(taskId: string): number {
@@ -2121,11 +2626,46 @@ export class ButlerEngine {
     return this.getRun(runId);
   }
 
+  retriggerVerifier(taskId: string): Task {
+    const task = this.getTask(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    if (task.stage === 'ended') {
+      throw new Error(`Cannot re-verify ended task: ${taskId}`);
+    }
+    const ts = this.now();
+    this.store.atomic(() => {
+      this.db
+        .prepare(
+          `UPDATE runs SET status = 'ended', holds_slot = 0, uses_human_slot = 0,
+           ended_at_ms = COALESCE(ended_at_ms, ?), updated_at_ms = ?
+           WHERE task_id = ? AND role = 'verifier' AND status != 'ended'`,
+        )
+        .run(ts, ts, taskId);
+      this.db
+        .prepare(
+          `UPDATE tasks SET stage = 'awaiting_review', verdict_status = 'pending',
+           verdict_json = NULL, verdict_claimed_at_ms = NULL, verdict_head_sha = '',
+           updated_at_ms = ?, revision = revision + 1 WHERE id = ? AND stage != 'ended'`,
+        )
+        .run(ts, taskId);
+      this.#appendTaskEvent(taskId, task.spaceId, 'verifier_retriggered', null, { reviewTier: task.reviewTier }, ts);
+      this.enqueueEffect({
+        kind: 'run_verifier',
+        dedupeKey: `verify:${taskId}:retry:${ts}`,
+        spaceId: task.spaceId,
+        taskId,
+        priority: 65,
+        payload: { taskId, spaceId: task.spaceId, reviewTier: task.reviewTier },
+      });
+    });
+    return this.getTask(taskId)!;
+  }
+
   createVerifierRun(taskId: string): Run {
     const task = this.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     const space = this.getSpace(task.spaceId);
-    const preset = MODEL_PRESETS[space?.modelPreset || 'balanced'] || MODEL_PRESETS.balanced;
+    const models = resolveSpaceModels(space);
     const ts = this.now();
     const runId = newId('vrf');
     this.db
@@ -2136,7 +2676,7 @@ export class ButlerEngine {
           last_activity_at_ms, created_at_ms, updated_at_ms
         ) VALUES (?, ?, ?, 'thread', 'verifier', '', ?, ?, ?, 'pending', 0, 1, ?, ?, ?)`,
       )
-      .run(runId, task.id, task.spaceId, preset.verifier, task.worktreePath, task.branchName, ts, ts, ts);
+      .run(runId, task.id, task.spaceId, models.verifier, task.worktreePath, task.branchName, ts, ts, ts);
     return this.getRun(runId)!;
   }
 
@@ -2256,6 +2796,7 @@ export class ButlerEngine {
       scope: String(row.scope),
       track: row.track as TaskTrack,
       modelTier: row.model_tier as ModelTier,
+      modelId: String(row.model_id || ''),
       priority: Number(row.priority),
       stage: row.stage as TaskStage,
       outcome: (row.outcome ?? null) as TaskOutcome | null,
@@ -2372,16 +2913,20 @@ export class ButlerEngine {
     return this.#hydrateLedger(this.db.prepare('SELECT * FROM working_state_entries WHERE id = ?').get(id) as Row);
   }
 
-  resolveLedgerEntry(entryId: string, status: LedgerStatus = 'done'): LedgerEntry | null {
+  resolveLedgerEntry(entryId: string, status: LedgerStatus = 'done'): LedgerEntry {
     if (!['done', 'superseded', 'active'].includes(status)) {
       throw new Error(`Invalid ledger status: ${status}`);
+    }
+    const existing = this.db.prepare('SELECT id FROM working_state_entries WHERE id = ?').get(entryId) as Row | null;
+    if (!existing) {
+      throw new Error(`Ledger entry not found: ${entryId}`);
     }
     const ts = this.now();
     this.db
       .prepare('UPDATE working_state_entries SET status = ?, closed_at_ms = ?, updated_at_ms = ? WHERE id = ?')
       .run(status, status === 'active' ? null : ts, ts, entryId);
-    const row = this.db.prepare('SELECT * FROM working_state_entries WHERE id = ?').get(entryId) as Row | null;
-    return row ? this.#hydrateLedger(row) : null;
+    const row = this.db.prepare('SELECT * FROM working_state_entries WHERE id = ?').get(entryId) as Row;
+    return this.#hydrateLedger(row);
   }
 
   listLedger(spaceId: string, { includeRecentlyClosed = true }: { includeRecentlyClosed?: boolean } = {}): LedgerEntry[] {
@@ -2556,9 +3101,19 @@ export class ButlerEngine {
     ];
 
     if (mode === 'full') {
+      if (space.folders.length > 0) {
+        lines.push(`folders: ${space.folders.map((f) => `${f.path}${f.isPrimary ? ' (primary)' : ''}`).join(', ')}`);
+      }
       if (space.instructions) {
         lines.push(`instructions: ${space.instructions}`);
       }
+      lines.push(
+        'coordinator_quickref (MCP server="agy-butler_core", spaceId auto-injected):',
+        '- Delegate code edits via butler_task_dispatch({ title, goal, scope?, writeScopes?, dependsOn?, doneWhen?, requireVerdict?, isolationMode? }); standard test commands (bun test, tsc --noEmit, pytest, cargo test, go test) in doneWhen execute without pausing, and dependsOn tasks auto-fast-forward their untouched worktree to the latest targetRef before launch.',
+        '- Record durable rules/decisions/risks via butler_ledger_manage({ action:"add"|"resolve"|"list", kind:"constraint"|"correction"|"open_question"|"context_gap", content }); store long-term project docs via butler_memory_write({ file, content }) / butler_memory_search({ query }).',
+        '- Handle live events: butler_overview({}), butler_task_answer({ taskId, answer }), butler_task_send({ taskId, message }), butler_task_diff({ taskId }), butler_verdict_claim({ taskId }), butler_task_land({ taskId, action:"preview"|"merge"|"rebase" }), butler_space_rotate({}).',
+        '- Never edit repo files directly and never sleep/poll; summarize concisely in plain language and end your turn so Watchdog wakes you automatically.',
+      );
       if (tasks.length === 0) {
         lines.push('tasks: (none active)');
       } else {

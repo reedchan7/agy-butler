@@ -1,8 +1,14 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { HostClientLike } from './types.ts';
+import type { AvailableModel, HostClientLike } from './types.ts';
 
 const execFileAsync = promisify(execFile);
+
+const FALLBACK_MODELS: AvailableModel[] = [
+  { id: 'pro', label: 'Pro (Default)' },
+  { id: 'flash', label: 'Flash (Default)' },
+  { id: 'flash_lite', label: 'Flash Lite' },
+];
 
 /**
  * Clean adapter over Antigravity's documented local runtime APIs:
@@ -11,6 +17,7 @@ const execFileAsync = promisify(execFile);
  */
 export class AntigravityHostClient implements HostClientLike {
   readonly env: Record<string, string | undefined>;
+  #modelsCache: { fetchedAtMs: number; models: AvailableModel[] } | null = null;
 
   constructor({ env = process.env }: { env?: Record<string, string | undefined> } = {}) {
     this.env = env;
@@ -140,10 +147,12 @@ export class AntigravityHostClient implements HostClientLike {
     { title, asUser = false, model, projectId }: { title?: string; asUser?: boolean; model?: string; projectId?: string } = {},
   ): Promise<Record<string, unknown>> {
     const args = ['send-message'];
-    if (title) args.push('--title', title);
     if (asUser) {
+      // agentapi rejects combining --title with --as-user
       args.push('--as-user');
       if (model) args.push('--model', model);
+    } else if (title) {
+      args.push('--title', title);
     }
     args.push(conversationId, content);
     return this.#execAgentApi(args, { projectId });
@@ -151,5 +160,59 @@ export class AntigravityHostClient implements HostClientLike {
 
   async getConversationMetadata(conversationId: string): Promise<Record<string, unknown>> {
     return this.#execAgentApi(['get-conversation-metadata', conversationId]);
+  }
+
+  async listModels(): Promise<AvailableModel[]> {
+    const now = Date.now();
+    if (this.#modelsCache && now - this.#modelsCache.fetchedAtMs < 60_000) {
+      return this.#modelsCache.models;
+    }
+    if (!this.isConfigured()) {
+      return FALLBACK_MODELS;
+    }
+    try {
+      const url = `http://${this.lsAddress}/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': this.csrfToken,
+        },
+        body: '{}',
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return this.#modelsCache?.models || FALLBACK_MODELS;
+      const data = (await res.json()) as {
+        clientModelConfigs?: Array<{
+          label?: string;
+          modelId?: string;
+          tagTitle?: string;
+          quotaInfo?: { remainingFraction?: number };
+        }>;
+      };
+      const seen = new Set<string>();
+      const models: AvailableModel[] = [];
+      for (const cfg of data.clientModelConfigs || []) {
+        const id = String(cfg?.modelId || '').trim();
+        const label = String(cfg?.label || id).trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        models.push({
+          id,
+          label,
+          tag: cfg?.tagTitle ? String(cfg.tagTitle) : undefined,
+          remainingFraction:
+            typeof cfg?.quotaInfo?.remainingFraction === 'number' ? cfg.quotaInfo.remainingFraction : undefined,
+        });
+      }
+      if (models.length > 0) {
+        this.#modelsCache = { fetchedAtMs: now, models };
+        return models;
+      }
+    } catch {
+      // fall back to cached or default tiers
+    }
+    return this.#modelsCache?.models || FALLBACK_MODELS;
   }
 }

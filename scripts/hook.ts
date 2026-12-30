@@ -24,7 +24,7 @@ const ROTATION_FALLBACK_BYTES = 420 * 1024;
 const RUNAWAY_NUDGE_COOLDOWN_MS = 15000;
 const TRANSCRIPT_TAIL_BYTES = 65536;
 
-const STAGE_LABELS: Record<string, string> = {
+const STAGE_LABELS_EN: Record<string, string> = {
   needs_approval: 'Needs Approval',
   needs_answer: 'Needs Answer',
   awaiting_review: 'Awaiting Review',
@@ -34,6 +34,44 @@ const STAGE_LABELS: Record<string, string> = {
   idle: 'Paused',
   ended: 'Ended',
 };
+
+const STAGE_LABELS_ZH: Record<string, string> = {
+  needs_approval: '等你批准',
+  needs_answer: '等你回答',
+  awaiting_review: '待验收',
+  blocked_failed: '受阻待处理',
+  working: '推进中',
+  queued: '排队中',
+  idle: '已暂停',
+  ended: '已结束',
+};
+
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+function resolveIdeLocaleEnv(): string {
+  const explicit =
+    String(process.env.AGY_BUTLER_LOCALE || '').trim() ||
+    String(process.env.ANTIGRAVITY_LOCALE || '').trim();
+  if (explicit) return explicit.toLowerCase();
+  if (process.env.VSCODE_NLS_CONFIG) {
+    try {
+      const parsed = JSON.parse(process.env.VSCODE_NLS_CONFIG) as { locale?: string };
+      if (parsed?.locale) return String(parsed.locale).trim().toLowerCase();
+    } catch {
+      // ignore malformed VSCODE_NLS_CONFIG
+    }
+  }
+  return '';
+}
+
+function preferChineseFooter(space: Space, taskTitles: string[]): boolean {
+  const explicit = resolveIdeLocaleEnv();
+  if (explicit.startsWith('zh')) return true;
+  if (explicit.startsWith('en')) return false;
+  if (CJK_RE.test(space.name) || taskTitles.some((t) => CJK_RE.test(t))) return true;
+  const sysLang = String(process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || '').trim().toLowerCase();
+  return sysLang.startsWith('zh');
+}
 
 function readStdin(): string {
   try {
@@ -72,6 +110,22 @@ function escapeMarkdownCell(str: unknown): string {
 /**
  * Fast read-only lookup via bun:sqlite so ordinary non-Butler conversations incur zero write locks.
  */
+function getRevokedConversationReasonReadOnly(dbPath: string, conversationId: string): string | null {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    const row = db
+      .prepare('SELECT reason FROM revoked_conversations WHERE conversation_id = ? LIMIT 1')
+      .get(conversationId) as { reason?: string } | null;
+    return row ? String(row.reason || 'Space was deleted.') : null;
+  } catch {
+    // Table may not exist on pre-v5 databases
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
 function isRegisteredButlerConversationReadOnly(dbPath: string, conversationId: string): boolean {
   const db = new Database(dbPath, { readonly: true });
   try {
@@ -170,11 +224,25 @@ function buildWorkerContract(binding: ConversationBinding, engine: ButlerEngine)
 
   if (role === 'verifier') {
     lines.push(
-      'Role Contract: You are an independent read-only verifier. Inspect the worktree, git diff, tests, and artifacts directly, verify every done_when criterion, then call `butler_verdict_record` with verdict="passed" or "rejected" and concrete findings.',
+      'Role Contract (Independent Read-Only Verifier):',
+      '- Strictly read-only: never edit repository files or run mutating shell commands.',
+      '- Shell commands are automatically anchored to the assigned worktree; inspect real git diff, tests, and every done_when check directly.',
+      '- Record your verdict via MCP server "agy-butler_core":',
+      '  call_mcp_tool(ServerName="agy-butler_core", ToolName="butler_verdict_record", Arguments={ verdict: "passed"|"rejected", summary: "...", findings: ["..."] })',
+      '  (taskId and verifierRunId are auto-injected when omitted.)',
     );
   } else {
+    const wtNote =
+      task?.isolationMode === 'worktree' && task.worktreePath
+        ? `- Work strictly inside "${task.worktreePath}". Always pass absolute paths under that worktree for write_file/edit_file; run_command calls are auto-anchored inside it. Stage and commit cleanly on branch "${task.branchName}" before reporting ready.`
+        : '- Stay strictly within the assigned scope and verify every done_when criterion before reporting ready.';
     lines.push(
-      'Role Contract: Stay inside your assigned worktree. Commit your changes cleanly on your assigned branch before calling `butler_worker_report(status="ready")` with headline, changed[], verified, and optional learnings[]. If a requirement is ambiguous or needs approval, call `butler_worker_ask` and end your turn immediately.',
+      'Role Contract (Butler Worker):',
+      wtNote,
+      '- Report status via MCP server "agy-butler_core" (taskId and runId are auto-injected when omitted):',
+      '  • Ready / Blocked / Progress: call_mcp_tool(ServerName="agy-butler_core", ToolName="butler_worker_report", Arguments={ status: "ready"|"blocked"|"failed"|"progress", headline: "one-line plain outcome", changed: ["..."], verified: "commands/tests run", learnings: ["optional durable repo facts"] })',
+      '  • Need Human Decision: call_mcp_tool(ServerName="agy-butler_core", ToolName="butler_worker_ask", Arguments={ kind: "waiting_answer"|"waiting_approval", question: "...", options: ["..."] }) — then END YOUR TURN IMMEDIATELY.',
+      '- Never touch Butler internal storage, never commit secrets, and never force-push.',
     );
   }
   lines.push('</butler-worker-contract>');
@@ -270,29 +338,33 @@ function buildMainChatFooterMarkdown(engine: ButlerEngine, space: Space): string
   }
 
   const safeName = escapeHtml(String(space.name || '').replace(/[\r\n]+/g, ' '));
+  const isZh = preferChineseFooter(space, tasks.map((t) => t.title));
+  const labels = isZh ? STAGE_LABELS_ZH : STAGE_LABELS_EN;
   const clauses: string[] = [];
-  if (needsMe.length > 0) clauses.push(`${needsMe.length} need attention`);
-  if (active.length > 0) clauses.push(`${active.length} active`);
-  if (space.pausedAtMs) clauses.push('paused');
-  const summaryTitle = `Butler · ${safeName}: ${clauses.join(', ') || 'no active tasks'}`;
+  if (needsMe.length > 0) clauses.push(isZh ? `${needsMe.length} 件事等你处理` : `${needsMe.length} need attention`);
+  if (active.length > 0) clauses.push(isZh ? `${active.length} 个任务推进中` : `${active.length} active`);
+  if (space.pausedAtMs) clauses.push(isZh ? '空间已暂停' : 'paused');
+  const summaryTitle = isZh
+    ? `管家 · ${safeName}：${clauses.join('，') || '暂无进行中任务'}`
+    : `Butler · ${safeName}: ${clauses.join(', ') || 'no active tasks'}`;
 
   const rows: string[] = [];
   for (const t of tasks.slice(0, 8)) {
     const label =
       t.stage === 'awaiting_review' && t.verdictStatus === 'pending'
-        ? 'Verifying'
+        ? isZh ? '独立核验中' : 'Verifying'
         : t.latestRun?.stallReason
-          ? 'Stalled'
-          : STAGE_LABELS[t.stage] || t.stage;
+          ? isZh ? '进展停滞' : 'Stalled'
+          : labels[t.stage] || t.stage;
     const branch = t.branchName ? `\`${escapeMarkdownCell(t.branchName)}\`` : '—';
     const rawNote = t.latestRun?.stallReason
       ? t.latestRun.stallReason
       : t.humanQuestion?.question
         ? t.humanQuestion.question.slice(0, 64)
         : t.verdictStatus === 'passed'
-          ? 'Verification passed, ready to land'
+          ? isZh ? '独立核验已通过，可预演合入' : 'Verification passed, ready to land'
           : t.verdictStatus === 'rejected'
-            ? `Rejected: ${(t.verdict?.summary || '').slice(0, 52)}`
+            ? `${isZh ? '核验打回：' : 'Rejected: '}${(t.verdict?.summary || '').slice(0, 52)}`
             : (t.latestReport?.headline || t.latestReport?.summary || '—').slice(0, 64);
     rows.push(`| ${escapeMarkdownCell(label)} | ${escapeMarkdownCell(t.title)} | ${branch} | ${escapeMarkdownCell(rawNote)} |`);
   }
@@ -301,10 +373,15 @@ function buildMainChatFooterMarkdown(engine: ButlerEngine, space: Space): string
     '<details>',
     `<summary>${summaryTitle}</summary>`,
     '',
-    'Open Command Center: [Butler](sidecar://agy-butler/butler/)',
+    isZh ? '打开指挥台：[Butler](sidecar://agy-butler/butler/)' : 'Open Command Center: [Butler](sidecar://agy-butler/butler/)',
   ];
   if (rows.length > 0) {
-    lines.push('', '| Status | Task | Branch | Progress |', '| --- | --- | --- | --- |', ...rows);
+    lines.push(
+      '',
+      isZh ? '| 状态 | 任务 | 分支 | 当前进展 |' : '| Status | Task | Branch | Progress |',
+      '| --- | --- | --- | --- |',
+      ...rows,
+    );
   }
   lines.push('', '</details>');
   return lines.join('\n');
@@ -492,7 +569,9 @@ function handleEvent(engine: ButlerEngine, binding: ConversationBinding, payload
           cwd,
           boundSpaceId: binding.space.id,
         });
-        const nextRounds = turnState.countedToolRounds + (evalRes.counted ? 1 : 0);
+        // Parallel read_file calls issued in the same model invocation count as 1 round instead of penalizing batching.
+        const sameReadBatch = toolName === 'read_file' && invNum >= 0 && turnState.lastToolInvocationNum === invNum;
+        const nextRounds = turnState.countedToolRounds + (evalRes.counted && !sameReadBatch ? 1 : 0);
         const queuedReminder =
           evalRes.decision === 'allow' && evalRes.reminder ? evalRes.reminder : turnState.pendingNudge;
         engine.saveHookTurnState({
@@ -673,6 +752,21 @@ function handleEvent(engine: ButlerEngine, binding: ConversationBinding, payload
       if (run.status === 'running') {
         engine.markRunEnded(run.id, reason && !normalCompletion ? `stopped:${reason}` : '');
       }
+      if (task.verdictStatus === 'pending') {
+        engine.enqueueEffect({
+          kind: 'relay_to_butler',
+          dedupeKey: `verifier_stop:${run.id}`,
+          spaceId: binding.space.id,
+          taskId: task.id,
+          priority: 85,
+          payload: {
+            spaceId: binding.space.id,
+            taskId: task.id,
+            event: 'verifier_idle_without_verdict',
+            summary: `Independent verifier ended without submitting a verdict (${reason || 'natural end'}); inspect the session or re-run verification.`,
+          },
+        });
+      }
       return {};
     }
 
@@ -768,6 +862,34 @@ function main(): void {
   let engine: ButlerEngine | null = null;
   let resolvedNonButler = false;
   try {
+    const revokedReason = getRevokedConversationReasonReadOnly(dbPath, convId);
+    if (revokedReason !== null) {
+      if (event === 'PreToolUse') {
+        process.stdout.write(
+          JSON.stringify({
+            decision: 'deny',
+            reason: `[Butler Space Deleted] ${revokedReason} Stop immediately and end your turn without invoking any tools.`,
+          }),
+        );
+      } else if (event === 'SessionStart' || event === 'PreInvocation' || event === 'BeforeAgent' || event === 'UserPromptSubmit') {
+        process.stdout.write(
+          JSON.stringify({
+            injectSteps: [
+              {
+                systemMessage: {
+                  systemMessage: `<butler-stop-fence>\n${revokedReason}\nDo not execute any tools or modify any files. End your turn immediately.\n</butler-stop-fence>`,
+                  metadata: { source: 'agy-butler:revoked' },
+                },
+              },
+            ],
+          }),
+        );
+      } else {
+        process.stdout.write('{}');
+      }
+      return;
+    }
+
     if (!isRegisteredButlerConversationReadOnly(dbPath, convId)) {
       resolvedNonButler = true;
       process.stdout.write('{}');

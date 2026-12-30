@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { ensureDataLayout } from './paths.ts';
 import type { DataLayout } from './types.ts';
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 5;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS spaces (
   main_conversation_id TEXT NOT NULL DEFAULT '',
   policy_mode TEXT NOT NULL DEFAULT 'manual' CHECK (policy_mode IN ('manual', 'observe', 'auto')),
   model_preset TEXT NOT NULL DEFAULT 'balanced' CHECK (model_preset IN ('fast', 'balanced', 'ultimate')),
+  coordinator_model TEXT NOT NULL DEFAULT '',
+  worker_model TEXT NOT NULL DEFAULT '',
   max_workers INTEGER NOT NULL DEFAULT 6 CHECK (max_workers >= 1 AND max_workers <= 20),
   muted_kinds_json TEXT NOT NULL DEFAULT '["thread_replies","member_messages"]',
   verdict_gate_enabled INTEGER NOT NULL DEFAULT 0,
@@ -52,6 +54,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   scope TEXT NOT NULL DEFAULT '',
   track TEXT NOT NULL DEFAULT 'thread' CHECK (track IN ('subagent', 'thread')),
   model_tier TEXT NOT NULL DEFAULT 'flash' CHECK (model_tier IN ('flash_lite', 'flash', 'pro')),
+  model_id TEXT NOT NULL DEFAULT '',
   priority INTEGER NOT NULL DEFAULT 0,
   stage TEXT NOT NULL DEFAULT 'queued' CHECK (stage IN (
     'needs_approval',
@@ -299,6 +302,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
   body,
   tokenize='unicode61'
 );
+
+CREATE TABLE IF NOT EXISTS revoked_conversations (
+  conversation_id TEXT PRIMARY KEY,
+  reason TEXT NOT NULL DEFAULT '',
+  revoked_at_ms INTEGER NOT NULL
+);
 `;
 
 export class ButlerStore {
@@ -342,7 +351,8 @@ export class ButlerStore {
     if (currentVersion !== SCHEMA_VERSION) {
       this.#db.exec('PRAGMA journal_mode = WAL;');
       this.#db.exec('PRAGMA synchronous = NORMAL;');
-      this.#db.exec('PRAGMA journal_size_limit = 67108864;');
+      this.#db.exec('PRAGMA journal_size_limit = 4194304;');
+      this.#db.exec('PRAGMA wal_autocheckpoint = 200;');
       this.#db.exec(SCHEMA_SQL);
       this.#migrateSchema();
       this.#db
@@ -350,6 +360,8 @@ export class ButlerStore {
         .run('schema_version', String(SCHEMA_VERSION));
     } else {
       this.#db.exec('PRAGMA synchronous = NORMAL;');
+      this.#db.exec('PRAGMA journal_size_limit = 4194304;');
+      this.#db.exec('PRAGMA wal_autocheckpoint = 200;');
     }
   }
 
@@ -362,10 +374,13 @@ export class ButlerStore {
   }
 
   #migrateSchema(): void {
+    this.#addColumnIfMissing('spaces', 'coordinator_model', "coordinator_model TEXT NOT NULL DEFAULT ''");
+    this.#addColumnIfMissing('spaces', 'worker_model', "worker_model TEXT NOT NULL DEFAULT ''");
     this.#addColumnIfMissing('spaces', 'default_base_ref', "default_base_ref TEXT NOT NULL DEFAULT ''");
     this.#addColumnIfMissing('spaces', 'worktree_setup_cmd', "worktree_setup_cmd TEXT NOT NULL DEFAULT ''");
     this.#addColumnIfMissing('spaces', 'worktree_copy_files_json', "worktree_copy_files_json TEXT NOT NULL DEFAULT '[]'");
 
+    this.#addColumnIfMissing('tasks', 'model_id', "model_id TEXT NOT NULL DEFAULT ''");
     this.#addColumnIfMissing('tasks', 'verdict_head_sha', "verdict_head_sha TEXT NOT NULL DEFAULT ''");
     this.#addColumnIfMissing('tasks', 'isolation_mode', "isolation_mode TEXT NOT NULL DEFAULT 'worktree'");
     this.#addColumnIfMissing('tasks', 'base_ref', "base_ref TEXT NOT NULL DEFAULT ''");
@@ -435,6 +450,15 @@ export class ButlerStore {
 
   close(): void {
     this.#db.close();
+  }
+
+  checkpointWal(mode: 'PASSIVE' | 'TRUNCATE' = 'PASSIVE'): void {
+    if (this.readOnly) return;
+    try {
+      this.#db.exec(`PRAGMA wal_checkpoint(${mode});`);
+    } catch {
+      // non-fatal if another reader holds a lock
+    }
   }
 
   atomic<T>(work: () => T): T {

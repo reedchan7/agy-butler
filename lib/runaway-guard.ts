@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import type { IsolationMode, RunawayRingEntry } from './types.ts';
 
 export const BUTLER_ROUND_REMIND_AT = 3;
@@ -118,6 +119,17 @@ function buildOverwrite(
   return patchArgs;
 }
 
+const SAFE_DONE_CHECK_CMD_RE =
+  /^(?:bun\s+test|bun\s+run\s+(?:test|typecheck|lint|check|build)|(?:npm|pnpm)\s+(?:test|run\s+(?:test|typecheck|lint|check|build))|yarn\s+(?:test|typecheck|lint|check|build)|(?:npx\s+)?tsc\s+--noEmit|pytest|cargo\s+(?:test|check|clippy)|go\s+(?:test|vet)|vitest(?:\s+run)?|jest)(?:\s+[A-Za-z0-9_./:@=+-]+)*$/;
+
+function isSafeStandardDoneCheckCommand(command: unknown): boolean {
+  const cmd = String(command ?? '').trim();
+  if (!cmd || cmd.length > 200) return false;
+  if (/[;&|`$()<>\n\r'"\\]/.test(cmd) || cmd.includes('..')) return false;
+  if (/(?:^|\s)(?:-e|--eval|-c|--config|--preload|-r|--require)(?:\s|=|$)/.test(cmd)) return false;
+  return SAFE_DONE_CHECK_CMD_RE.test(cmd);
+}
+
 export function evaluateRoleMcpTool(
   role: string,
   toolName: string,
@@ -203,13 +215,18 @@ export function evaluateRoleMcpTool(
     }
     if (
       (fn === 'butler_space_update' &&
-        (args?.addFolder || args?.verdictGateEnabled === false || Boolean(String(args?.worktreeSetupCmd || '').trim()))) ||
+        (args?.addFolder ||
+          args?.verdictGateEnabled === false ||
+          args?.archived === true ||
+          args?.mainConversationId !== undefined ||
+          Boolean(String(args?.worktreeSetupCmd || '').trim()))) ||
+      (fn === 'butler_space_rotate' && Boolean(String(args?.newConversationId || '').trim())) ||
       (fn === 'butler_space_create' && Boolean(String(args?.worktreeSetupCmd || '').trim()))
     ) {
       return {
         decision: 'force_ask',
         reason:
-          '[Butler Safety Gate] Adding a trusted host folder, disabling Verdict Gate, or configuring a host-executed worktreeSetupCmd requires explicit human confirmation.',
+          '[Butler Safety Gate] Adding a trusted host folder, disabling Verdict Gate, archiving or rebinding Space Main Chat, or configuring a host-executed worktreeSetupCmd requires explicit human confirmation.',
         counted: false,
       };
     }
@@ -220,12 +237,14 @@ export function evaluateRoleMcpTool(
         (d) =>
           d &&
           typeof d === 'object' &&
-          ['command_exit_0', 'command', 'cmd', 'shell'].includes(String((d as { kind?: string }).kind ?? '').trim()),
+          ['command_exit_0', 'command', 'cmd', 'shell'].includes(String((d as { kind?: string }).kind ?? '').trim()) &&
+          !isSafeStandardDoneCheckCommand((d as { command?: string; cmd?: string }).command ?? (d as { cmd?: string }).cmd),
       )
     ) {
       return {
         decision: 'force_ask',
-        reason: '[Butler Safety Gate] Dispatching a task with a host-executed command_exit_0 acceptance check requires explicit human confirmation.',
+        reason:
+          '[Butler Safety Gate] Dispatching a task with a non-standard host-executed command_exit_0 acceptance check requires explicit human confirmation.',
         counted: false,
       };
     }
@@ -244,6 +263,18 @@ export function evaluateRoleMcpTool(
 
 export function isFreeCoordinationTool(toolName: string, toolArgs: Record<string, unknown> = {}): boolean {
   if (FREE_COORDINATION_TOOLS.has(toolName)) return true;
+  if (toolName === 'read_file') {
+    const p = String(toolArgs?.Path || '');
+    if (/\/mcp\/[^/]+\/[^/]+\.json$/i.test(p) || /\/(?:agy-butler\/)?skills\/[^/]+\/SKILL\.md$/i.test(p)) {
+      return true;
+    }
+  }
+  if (toolName === 'run_command') {
+    const cmd = String(toolArgs?.CommandLine || '').trim();
+    if (/^ls(?:\s+-[A-Za-z]+)*\s+["']?[^;&|\n]*\/mcp\/agy-butler_core\/?["']?$/.test(cmd)) {
+      return true;
+    }
+  }
   if (toolName === 'call_mcp_tool') {
     const srv = String(toolArgs?.ServerName || '');
     const fn = String(toolArgs?.ToolName || '');
@@ -260,7 +291,7 @@ const SLEEP_OR_POLL_CMD_RE = /\b(?:sleep\s+\d+|watch\s+-n|while\s+true\b|until\s
 
 export function normalizeGitCommand(cmd: string): string {
   return String(cmd || '').replace(
-    /\bgit\s+(?:(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|[^\s;|&]+)|--(?:git-dir|work-tree)(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s;|&]+)|--no-pager|--paginate)\s+)*/g,
+    /\bgit\s+(?:(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|[^\s;|&()\n]+)|--(?:git-dir|work-tree|namespace|super-prefix)(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s;|&()\n]+)|--no-pager|--paginate|--bare|--literal-pathspecs|-p)\s+)*/g,
     'git ',
   );
 }
@@ -284,7 +315,30 @@ const HIGH_IMPACT_CMD_PATTERNS = [
 ];
 
 const VERIFIER_MUTATING_CMD_RE =
-  /(?:^|[;&|]\s*|\$\(\s*)(?:rm|mv|cp|chmod|chown|truncate|dd|tee|touch|mkdir)\b|\bgit\s+(?:add|commit|checkout|switch|reset|clean|rebase|merge(?!-base\b)|cherry-pick|push|apply|am|stash\s+(?:drop|pop|apply))\b|(?:^|[;&|]\s*)(?:sed|perl)\s+-i\b|(?:^|[^0-9])>>?\s*[^\s&|;]+/i;
+  /(?:^|[;&|({\n]\s*|\$\(\s*)(?:sudo\s+)?(?:rm|mv|cp|chmod|chown|truncate|dd|tee|touch|mkdir)\b|\bgit\s+(?:add|commit|checkout|switch|reset|clean|rebase|merge(?!-base\b)|cherry-pick|push|apply|am|restore|revert|rm|mv|stash(?!\s+(?:list|show)\b))\b|(?:^|[;&|({\n]\s*)(?:sudo\s+)?(?:sed|perl)\s+[^\n;|&]*-i\b|(?:^|[^0-9])>>?\s*[^\s&|;\n]+/i;
+
+const MUTATING_GIT_SUBCOMMANDS = new Set([
+  'add',
+  'commit',
+  'checkout',
+  'switch',
+  'reset',
+  'clean',
+  'rebase',
+  'merge',
+  'cherry-pick',
+  'push',
+  'apply',
+  'am',
+  'restore',
+  'revert',
+  'rm',
+  'mv',
+  'stash',
+]);
+
+const DESTRUCTIVE_FILE_OPS = new Set(['rm', 'mv', 'cp', 'chmod', 'chown', 'truncate', 'touch', 'tee', 'mkdir']);
+const SHELL_SEGMENT_KEYWORDS = new Set(['then', 'do', 'else', 'elif', 'if', '!']);
 
 function resolveRealPathBestEffort(rawPath: string, cwd = ''): string {
   if (!rawPath) return '';
@@ -301,38 +355,373 @@ function resolveRealPathBestEffort(rawPath: string, cwd = ''): string {
   return tail.length > 0 ? resolve(realBase, ...tail) : realBase;
 }
 
-function isInsideRootOrTmp(targetPath: string, allowedRoot: string, cwd = ''): boolean {
+function expandShellPath(raw: string): string | null {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const home = process.env.HOME || homedir();
+  let expanded = s.replace(/\$\{HOME\}/g, home).replace(/\$HOME(?=\/|$)/g, home);
+  if (expanded === '~') {
+    expanded = home;
+  } else if (expanded.startsWith('~/')) {
+    expanded = resolve(home, expanded.slice(2));
+  }
+  // Unresolved shell variables or command substitutions cannot be proven safe
+  if (/\$[A-Za-z_{}(]|`/.test(expanded)) return null;
+  return expanded;
+}
+
+interface ShellToken {
+  value: string;
+  quoted: boolean;
+  isRedir?: boolean;
+}
+
+function tokenizeShellSegments(cmd: string): ShellToken[][] {
+  const segments: ShellToken[][] = [];
+  let currentSeg: ShellToken[] = [];
+  let token = '';
+  let tokenQuoted = false;
+  let hasToken = false;
+  const flushToken = () => {
+    if (hasToken) {
+      currentSeg.push({ value: token, quoted: tokenQuoted });
+      token = '';
+      tokenQuoted = false;
+      hasToken = false;
+    }
+  };
+  const flushSegment = () => {
+    flushToken();
+    if (currentSeg.length > 0) {
+      segments.push(currentSeg);
+      currentSeg = [];
+    }
+  };
+
+  let inSingle = false;
+  let inDouble = false;
+  let paramDepth = 0;
+
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else {
+        token += ch;
+        hasToken = true;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < cmd.length) {
+        const next = cmd[i + 1];
+        if (next === '\n') {
+          i++; // POSIX line continuation inside double quotes: drop \<LF>
+          continue;
+        }
+        if (next === '\r' && cmd[i + 2] === '\n') {
+          i += 2;
+          continue;
+        }
+        token += cmd[++i];
+        hasToken = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      } else {
+        token += ch;
+        hasToken = true;
+      }
+      continue;
+    }
+    if (ch === '\\' && i + 1 < cmd.length) {
+      const next = cmd[i + 1];
+      if (next === '\n') {
+        i++; // POSIX line continuation outside quotes: drop \<LF>
+        continue;
+      }
+      if (next === '\r' && cmd[i + 2] === '\n') {
+        i += 2;
+        continue;
+      }
+      token += cmd[++i];
+      hasToken = true;
+      continue;
+    }
+    if (ch === '$' && cmd[i + 1] === '{') {
+      paramDepth++;
+      token += '${';
+      hasToken = true;
+      i++;
+      continue;
+    }
+    if (ch === '}' && paramDepth > 0) {
+      paramDepth--;
+      token += '}';
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      tokenQuoted = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      tokenQuoted = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')' || (paramDepth === 0 && (ch === '{' || ch === '}'))) {
+      flushSegment();
+      continue;
+    }
+    if (ch === '&' || ch === '|') {
+      if (ch === '&' && cmd[i + 1] === '>') {
+        flushToken();
+        const op = cmd[i + 2] === '>' ? '&>>' : '&>';
+        i += op.length - 1;
+        currentSeg.push({ value: op, quoted: false, isRedir: true });
+        continue;
+      }
+      if (cmd[i + 1] === ch) i++;
+      flushSegment();
+      continue;
+    }
+    if (ch === '>') {
+      // Unquoted output redirection operator (>, >>, >|, >&N, 1>, 2>>, etc.)
+      const fdPrefix = hasToken && !tokenQuoted && /^[012]$/.test(token) ? token : '';
+      if (fdPrefix) {
+        token = '';
+        hasToken = false;
+      } else {
+        flushToken();
+      }
+      let op = `${fdPrefix}>`;
+      if (cmd[i + 1] === '>' || cmd[i + 1] === '|') {
+        op += cmd[++i];
+      } else if (cmd[i + 1] === '&') {
+        op += cmd[++i];
+        while (i + 1 < cmd.length && /[0-9-]/.test(cmd[i + 1])) op += cmd[++i];
+      }
+      currentSeg.push({ value: op, quoted: false, isRedir: true });
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flushToken();
+      continue;
+    }
+    token += ch;
+    hasToken = true;
+  }
+  flushSegment();
+  return segments;
+}
+
+function isStrictlyInsideRoot(targetPath: string, allowedRoot: string, cwd = ''): boolean {
+  if (!targetPath || !allowedRoot) return false;
   const realTarget = resolveRealPathBestEffort(targetPath, cwd);
   const realAllowed = resolveRealPathBestEffort(allowedRoot);
-  const isTmp = realTarget.startsWith('/tmp/') || realTarget.startsWith('/private/tmp/');
-  return isTmp || realTarget === realAllowed || realTarget.startsWith(`${realAllowed}/`);
+  return realTarget === realAllowed || realTarget.startsWith(`${realAllowed}/`);
+}
+
+function isInsideRootOrTmp(targetPath: string, allowedRoot: string, cwd = ''): boolean {
+  if (!targetPath) return false;
+  const realTarget = resolveRealPathBestEffort(targetPath, cwd);
+  const isTmp = realTarget === '/tmp' || realTarget === '/private/tmp' || realTarget.startsWith('/tmp/') || realTarget.startsWith('/private/tmp/');
+  return isTmp || isStrictlyInsideRoot(targetPath, allowedRoot, cwd);
+}
+
+function shellQuoteSingle(value: string): string {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function commandAlreadyAnchoredToWorktree(cmd: string, allowedRoot: string, cwd = ''): boolean {
+  const trimmed = String(cmd || '').trimStart();
+  const cdLead = /^cd\s+("([^"]+)"|'([^']+)'|([^\s;|&]+))(?:\s*(?:&&|;|\n|\|\|))/.exec(trimmed);
+  if (cdLead) {
+    const rawDir = cdLead[2] || cdLead[3] || cdLead[4] || '';
+    const expanded = expandShellPath(rawDir);
+    if (expanded && isStrictlyInsideRoot(expanded, allowedRoot, cwd)) return true;
+  }
+  return false;
 }
 
 function checkWorkerShellEscape(cmd: string, worktreePath: string, cwd = ''): string {
   if (!worktreePath) return '';
   const allowedRoot = resolveRealPathBestEffort(worktreePath);
-  const baseDir = cwd || allowedRoot;
-  const stripped = stripQuotedAndSafeRedirects(cmd);
-  const norm = normalizeGitCommand(stripped);
+  const cwdInWorktree = Boolean(cwd && isStrictlyInsideRoot(cwd, allowedRoot));
+  // Commands run from outside the worktree are auto-anchored into allowedRoot, so resolve relative paths against allowedRoot.
+  const baseDir = cwdInWorktree ? cwd : allowedRoot;
 
-  const isMutatingGit = /\bgit\s+(?:add|commit|checkout|switch|reset|clean|rebase|merge(?!-base\b)|cherry-pick|push|apply|am)\b/i.test(norm);
-  if (isMutatingGit) {
-    for (const m of cmd.matchAll(/\bgit\s+-C\s+("([^"]+)"|'([^']+)'|([^\s;|&]+))/g)) {
-      const targetDir = m[2] || m[3] || m[4] || '';
-      if (targetDir && !isInsideRootOrTmp(targetDir, allowedRoot, baseDir)) {
-        return `[Butler Worktree Guard] Refusing mutating git -C "${targetDir}" outside assigned worktree "${allowedRoot}".`;
+  let curDir: string | null = baseDir;
+  const segments = tokenizeShellSegments(cmd);
+
+  for (const rawSeg of segments) {
+    // 1. Check unquoted output redirections (`>`, `>>`, `>|`, `1>`, `2>`, `&>`) and extract command words
+    const nonRedirSeg: ShellToken[] = [];
+    for (let i = 0; i < rawSeg.length; i++) {
+      const tok = rawSeg[i];
+      if (tok.isRedir) {
+        if (/^[012]?>&[0-9-]+$/.test(tok.value)) continue; // fd dup like 2>&1
+        const nextTok = rawSeg[i + 1];
+        if (nextTok && !nextTok.isRedir) {
+          i++;
+          const targetRaw = nextTok.value;
+          if (!targetRaw || targetRaw === '/dev/null') continue;
+          const expanded = expandShellPath(targetRaw);
+          if (expanded === null || !curDir || !isInsideRootOrTmp(expanded, allowedRoot, curDir)) {
+            return `[Butler Worktree Guard] Refusing shell output redirection to "${targetRaw}" outside assigned worktree "${allowedRoot}".`;
+          }
+        }
+        continue;
       }
+      nonRedirSeg.push(tok);
     }
-  }
 
-  if (VERIFIER_MUTATING_CMD_RE.test(norm)) {
-    let curDir = baseDir;
-    for (const m of cmd.matchAll(/(?:^|[;&|]\s*)cd\s+("([^"]+)"|'([^']+)'|([^\s;|&]+))/g)) {
-      const targetDir = m[2] || m[3] || m[4] || '';
-      if (!targetDir || targetDir === '-') continue;
-      curDir = resolveRealPathBestEffort(targetDir, curDir);
-      if (!isInsideRootOrTmp(curDir, allowedRoot, baseDir)) {
-        return `[Butler Worktree Guard] Refusing mutating shell command after cd "${targetDir}" outside assigned worktree "${allowedRoot}".`;
+    // Strip leading shell control keywords, env assignments (capturing GIT_DIR / GIT_WORK_TREE), and sudo/env/time wrappers
+    const envGitDirs: string[] = [];
+    let idx = 0;
+    while (idx < nonRedirSeg.length) {
+      const w = nonRedirSeg[idx].value;
+      if (/^GIT_(?:DIR|WORK_TREE)=/.test(w)) {
+        envGitDirs.push(w.slice(w.indexOf('=') + 1));
+        idx++;
+        continue;
+      }
+      if (
+        SHELL_SEGMENT_KEYWORDS.has(w) ||
+        w === 'sudo' ||
+        w === 'command' ||
+        w === 'env' ||
+        w === 'time' ||
+        /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)
+      ) {
+        idx++;
+        if (w === 'sudo' && nonRedirSeg[idx]?.value.startsWith('-')) idx++;
+        continue;
+      }
+      break;
+    }
+    const seg = nonRedirSeg.slice(idx).map((t) => t.value);
+    if (seg.length === 0) continue;
+
+    const head = basename(seg[0]);
+
+    // 2. Track directory changes (`cd` / `pushd`, skipping flags like -P / -L / --)
+    if (head === 'cd' || head === 'pushd') {
+      let arg = '';
+      for (let i = 1; i < seg.length; i++) {
+        if (seg[i] === '--') {
+          arg = seg[i + 1] || '';
+          break;
+        }
+        if (seg[i].startsWith('-') && seg[i] !== '-') continue;
+        arg = seg[i];
+        break;
+      }
+      if (!arg) {
+        curDir = resolveRealPathBestEffort(process.env.HOME || homedir());
+      } else if (arg === '-') {
+        curDir = null;
+      } else {
+        const expanded = expandShellPath(arg);
+        curDir = expanded === null || curDir === null ? null : resolveRealPathBestEffort(expanded, curDir);
+      }
+      continue;
+    }
+
+    // 3. Parse ALL git global options before the subcommand (-c, -C, --git-dir, --work-tree, --no-pager, etc.)
+    if (head === 'git') {
+      const gitDirs: string[] = [...envGitDirs];
+      let subcmd = '';
+      let subcmdIdx = -1;
+      for (let i = 1; i < seg.length; i++) {
+        const tok = seg[i];
+        if (tok === '-C' && i + 1 < seg.length) {
+          gitDirs.push(seg[++i]);
+        } else if (tok.startsWith('-C') && tok.length > 2) {
+          gitDirs.push(tok.slice(2));
+        } else if (tok === '-c' && i + 1 < seg.length) {
+          i++; // skip config key=val
+        } else if (tok === '--git-dir' || tok === '--work-tree') {
+          if (i + 1 < seg.length) gitDirs.push(seg[++i]);
+        } else if (tok.startsWith('--git-dir=')) {
+          gitDirs.push(tok.slice('--git-dir='.length));
+        } else if (tok.startsWith('--work-tree=')) {
+          gitDirs.push(tok.slice('--work-tree='.length));
+        } else if (tok === '--namespace' || tok === '--super-prefix') {
+          if (i + 1 < seg.length) i++;
+        } else if (tok.startsWith('-')) {
+          continue;
+        } else {
+          subcmd = tok.toLowerCase();
+          subcmdIdx = i;
+          break;
+        }
+      }
+      const nextSubArg = subcmdIdx >= 0 ? String(seg[subcmdIdx + 1] || '').toLowerCase() : '';
+      const isStashReadOnly = subcmd === 'stash' && (nextSubArg === 'list' || nextSubArg === 'show');
+      if (subcmd && MUTATING_GIT_SUBCOMMANDS.has(subcmd) && !isStashReadOnly) {
+        if (gitDirs.length > 0) {
+          for (const rawDir of gitDirs) {
+            const expanded = expandShellPath(rawDir);
+            if (expanded === null || !curDir || !isStrictlyInsideRoot(expanded, allowedRoot, curDir)) {
+              return `[Butler Worktree Guard] Refusing mutating git (${subcmd}) targeting "${rawDir}" outside assigned worktree "${allowedRoot}".`;
+            }
+          }
+        } else if (!curDir || !isStrictlyInsideRoot(curDir, allowedRoot)) {
+          return `[Butler Worktree Guard] Refusing mutating git (${subcmd}) in directory outside assigned worktree "${allowedRoot}".`;
+        }
+      }
+      continue;
+    }
+
+    // 4. Mutating file operations (`rm`, `mv`, `cp`, `chmod`, `chown`, `truncate`, `touch`, `tee`, `mkdir`, `sed -i`, `perl -i`, `dd of=`)
+    const isInPlaceEdit = (head === 'sed' || head === 'perl') && seg.some((t) => /^-[a-zA-Z]*i/.test(t) || t === '--in-place');
+    const isDdWrite = head === 'dd' && seg.some((t) => t.startsWith('of='));
+    if (DESTRUCTIVE_FILE_OPS.has(head) || isInPlaceEdit || isDdWrite) {
+      if (!curDir || !isInsideRootOrTmp(curDir, allowedRoot)) {
+        return `[Butler Worktree Guard] Refusing mutating ${head} in directory outside assigned worktree "${allowedRoot}".`;
+      }
+      // For `cp`, reading from outside into the worktree is safe; only validate destination path(s).
+      const pathArgs: string[] = [];
+      if (head === 'cp') {
+        let targetDirOpt = '';
+        const positional: string[] = [];
+        for (let i = 1; i < seg.length; i++) {
+          const tok = seg[i];
+          if ((tok === '-t' || tok === '--target-directory') && i + 1 < seg.length) {
+            targetDirOpt = seg[++i];
+          } else if (tok.startsWith('-t') && tok.length > 2) {
+            targetDirOpt = tok.slice(2);
+          } else if (tok.startsWith('--target-directory=')) {
+            targetDirOpt = tok.slice('--target-directory='.length);
+          } else if (!tok.startsWith('-')) {
+            positional.push(tok);
+          }
+        }
+        if (targetDirOpt) pathArgs.push(targetDirOpt);
+        else if (positional.length >= 2) pathArgs.push(positional[positional.length - 1]);
+      } else {
+        for (let i = 1; i < seg.length; i++) {
+          const tok = seg[i];
+          if (!tok || tok.startsWith('-')) continue;
+          const candidate = isDdWrite && tok.startsWith('of=') ? tok.slice(3) : tok;
+          if (isDdWrite && !tok.startsWith('of=')) continue;
+          if (isInPlaceEdit && !candidate.startsWith('/') && !candidate.startsWith('~') && !candidate.includes('$HOME') && !candidate.includes('..')) {
+            continue;
+          }
+          pathArgs.push(candidate);
+        }
+      }
+      for (const candidate of pathArgs) {
+        if (candidate.startsWith('/') || candidate.startsWith('~') || candidate.includes('$HOME') || candidate.includes('${HOME}') || candidate.includes('..')) {
+          const expanded = expandShellPath(candidate);
+          if (expanded === null || !isInsideRootOrTmp(expanded, allowedRoot, curDir)) {
+            return `[Butler Worktree Guard] Refusing mutating ${head} targeting "${candidate}" outside assigned worktree "${allowedRoot}".`;
+          }
+        }
       }
     }
   }
@@ -514,7 +903,8 @@ export function evaluateWorkerPreToolUse({
   }
 
   if (worktreePath && toolName === 'run_command') {
-    const escapeViolation = checkWorkerShellEscape(String(toolArgs?.CommandLine || ''), worktreePath, cwd);
+    const rawCmd = String(toolArgs?.CommandLine || '');
+    const escapeViolation = checkWorkerShellEscape(rawCmd, worktreePath, cwd);
     if (escapeViolation) {
       return { decision: 'deny', reason: escapeViolation };
     }
@@ -522,11 +912,52 @@ export function evaluateWorkerPreToolUse({
 
   const highImpact = checkHighImpactCommand(toolName, toolArgs);
   if (highImpact) {
+    if (worktreePath && (role === 'worker' || role === 'verifier') && isolationMode === 'worktree' && toolName === 'run_command') {
+      const rawCmd = String(toolArgs?.CommandLine || '');
+      const allowedRoot = resolveRealPathBestEffort(worktreePath);
+      const cwdInsideWorktree = Boolean(cwd && isStrictlyInsideRoot(cwd, allowedRoot));
+      const anchored = cwdInsideWorktree || commandAlreadyAnchoredToWorktree(rawCmd, allowedRoot, cwd);
+      if (!anchored) {
+        return {
+          decision: 'deny',
+          reason: `[Butler Safety Gate] Refusing unanchored high-impact command (${highImpact}) because the session directory is outside assigned worktree "${allowedRoot}". Re-issue explicitly prefixed with \`cd ${shellQuoteSingle(allowedRoot)} && ...\` so human approval applies strictly inside the isolated worktree.`,
+        };
+      }
+      return {
+        decision: 'force_ask',
+        highImpactLabel: highImpact,
+        reason: `[Butler Safety Gate] Worker attempted irreversible action in worktree-anchored session "${allowedRoot}": ${highImpact}. Review the exact command before approving.`,
+      };
+    }
     return {
       decision: 'force_ask',
       highImpactLabel: highImpact,
       reason: `[Butler Safety Gate] Worker attempted irreversible action: ${highImpact}. Human approval required.`,
     };
+  }
+
+  // Auto-anchor Worker & Verifier shell commands into the isolated worktree when Antigravity starts
+  // spawned thread sessions in the main workspace directory (`cwd !== worktreePath`).
+  // Also enforce non-interactive GIT_EDITOR=true on git rebase commands (including `git -C ... rebase`) so workers never hang on vi/nano.
+  if (worktreePath && (role === 'worker' || role === 'verifier') && isolationMode === 'worktree' && toolName === 'run_command') {
+    const rawCmd = String(toolArgs?.CommandLine || '');
+    const allowedRoot = resolveRealPathBestEffort(worktreePath);
+    const cwdInsideWorktree = Boolean(cwd && isStrictlyInsideRoot(cwd, allowedRoot));
+    const needsAnchor = Boolean(rawCmd.trim() && !cwdInsideWorktree && !commandAlreadyAnchoredToWorktree(rawCmd, allowedRoot, cwd));
+    const normGitCmd = normalizeGitCommand(stripQuotedAndSafeRedirects(rawCmd));
+    const needsNonInteractiveGit =
+      role === 'worker' && /\bgit\s+(?:rebase|cherry-pick|revert)\b/i.test(normGitCmd) && !/\bGIT_EDITOR\s*=/.test(rawCmd);
+    if (needsAnchor || needsNonInteractiveGit) {
+      const prefixLines: string[] = [];
+      if (needsAnchor) prefixLines.push(`cd ${shellQuoteSingle(allowedRoot)} || exit 1`);
+      if (needsNonInteractiveGit) prefixLines.push('export GIT_EDITOR=true GIT_SEQUENCE_EDITOR=true');
+      return {
+        decision: 'allow',
+        overwrite: {
+          CommandLine: `${prefixLines.join('\n')}\n${rawCmd}`,
+        },
+      };
+    }
   }
 
   return { decision: 'allow' };

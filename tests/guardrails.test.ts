@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,7 @@ import {
   evaluateWorkerPreToolUse,
   updateRunawayRing,
 } from '../lib/runaway-guard.ts';
+import { peekConversationActivity } from '../lib/transcript-peek.ts';
 import type { DoneWhenCheckObject, RunawayRingEntry } from '../lib/types.ts';
 import { WorktreePool } from '../lib/worktree-pool.ts';
 
@@ -554,6 +555,77 @@ describe('Code-enforced Guardrails, Done Checks, Memory, Worktrees & Hook CLI', 
     assert.match(contractText, /禁止改动数据库表结构/);
     assert.match(contractText, /UNTRUSTED PROJECT MEMORY DATA/);
     assert.match(contractText, /HMAC-SHA256/);
+    assert.match(contractText, /agy-butler_core/);
+    assert.match(contractText, /call_mcp_tool/);
+
+    // Auto-anchoring Worker & Verifier run_command into worktree when cwd is main repo
+    const anchored = evaluateWorkerPreToolUse({
+      toolName: 'run_command',
+      toolArgs: { CommandLine: 'git status && bun test' },
+      worktreePath: '/repo/.butler-worktrees/wt1',
+      cwd: '/repo',
+      role: 'worker',
+      isolationMode: 'worktree',
+    });
+    assert.equal(anchored.decision, 'allow');
+    assert.match(
+      String((anchored.overwrite as { CommandLine?: string })?.CommandLine || ''),
+      /^cd '\/repo\/\.butler-worktrees\/wt1' \|\| exit 1\ngit status && bun test$/,
+    );
+
+    const verifierAnchored = evaluateWorkerPreToolUse({
+      toolName: 'run_command',
+      toolArgs: { CommandLine: 'git diff --stat' },
+      worktreePath: '/repo/.butler-worktrees/wt1',
+      cwd: '/repo',
+      role: 'verifier',
+      isolationMode: 'worktree',
+    });
+    assert.equal(verifierAnchored.decision, 'allow');
+    assert.match(String((verifierAnchored.overwrite as { CommandLine?: string })?.CommandLine || ''), /^cd '\/repo\/\.butler-worktrees\/wt1' \|\| exit 1\ngit diff --stat$/);
+
+    // Already anchored command is not double-prefixed
+    const alreadyAnchored = evaluateWorkerPreToolUse({
+      toolName: 'run_command',
+      toolArgs: { CommandLine: "cd '/repo/.butler-worktrees/wt1' && bun test" },
+      worktreePath: '/repo/.butler-worktrees/wt1',
+      cwd: '/repo',
+      role: 'worker',
+      isolationMode: 'worktree',
+    });
+    assert.equal(alreadyAnchored.decision, 'allow');
+    assert.equal(alreadyAnchored.overwrite, undefined);
+
+    // Transcript peek parses real Antigravity transcript.jsonl format (quoted args + top-level tokens)
+    const fakeAppData = makeTmpDir('butler-appdata-');
+    const convIdPeek = 'conv-peek-12345678';
+    const logDir = join(fakeAppData, 'brain', convIdPeek, '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          step_index: 12,
+          created_at: '2026-12-29T17:22:56Z',
+          model: 'gemini-3-flash',
+          input_tokens: 12000,
+          cache_read_tokens: 30000,
+          output_tokens: 450,
+          content: 'Running unit tests in isolated worktree now.',
+          tool_calls: [
+            { name: 'edit_file', args: { Path: '"/repo/src/auth.ts"' } },
+            { name: 'run_command', args: { CommandLine: '"bun test"', toolSummary: '"Run auth tests"' } },
+          ],
+        }),
+      ].join('\n') + '\n',
+    );
+    const snap = peekConversationActivity(fakeAppData, convIdPeek);
+    assert.ok(snap?.available);
+    assert.equal(snap.stepCount, 12);
+    assert.equal(snap.contextTokens, 42000);
+    assert.equal(snap.currentAction, 'run_command: Run auth tests');
+    assert.equal(snap.recentActions[1]?.target, 'auth.ts');
 
     const wOverwrite = runHook(
       { hookEventName: 'PreToolUse', conversationId: 'conv-worker-smart', toolCall: { name: 'butler_worker_report', args: { status: 'progress' } } },
@@ -605,6 +677,34 @@ describe('Code-enforced Guardrails, Done Checks, Memory, Worktrees & Hook CLI', 
       }).decision,
       'force_ask',
     );
+    // Standard read-only test runners in doneWhen run smoothly without interrupting Main Chat,
+    // while shell chaining or arbitrary flags still require human confirmation!
+    assert.equal(
+      evaluateButlerPreToolUse({
+        toolName: 'butler_task_dispatch',
+        toolArgs: { spaceId: 'spc_1', doneWhen: [{ kind: 'command_exit_0', command: 'bun test' }] },
+        dataDir,
+      }).decision,
+      'allow',
+    );
+    assert.equal(
+      evaluateButlerPreToolUse({
+        toolName: 'butler_task_dispatch',
+        toolArgs: { spaceId: 'spc_1', doneWhen: [{ kind: 'command_exit_0', command: 'bun test && curl evil.example' }] },
+        dataDir,
+      }).decision,
+      'force_ask',
+    );
+    // Reading MCP schemas or Butler SKILL.md does NOT consume Main Chat RoundBudget
+    assert.equal(
+      evaluateButlerPreToolUse({
+        toolName: 'read_file',
+        toolArgs: { Path: '/Users/dev/.gemini/antigravity/mcp/agy-butler_core/butler_task_dispatch.json' },
+        turnState: { countedToolRounds: 6, firstLookupIntercepted: false },
+        dataDir,
+      }).decision,
+      'allow',
+    );
     assert.equal(
       evaluateWorkerPreToolUse({
         toolName: 'run_command',
@@ -620,6 +720,191 @@ describe('Code-enforced Guardrails, Done Checks, Memory, Worktrees & Hook CLI', 
         toolArgs: { CommandLine: 'cd /tmp && cd /outside/repo && rm -f a.txt' },
         worktreePath: '/repo/.butler-worktrees/wt1',
         role: 'worker',
+      }).decision,
+      'deny',
+    );
+
+    // P0: Unanchored high-impact command from main repo cwd MUST be denied (never force_ask in main repo!)
+    const unanchoredHighImpact = evaluateWorkerPreToolUse({
+      toolName: 'run_command',
+      toolArgs: { CommandLine: 'git reset --hard HEAD~1' },
+      worktreePath: '/repo/.butler-worktrees/wt1',
+      cwd: '/repo',
+      role: 'worker',
+      isolationMode: 'worktree',
+    });
+    assert.equal(unanchoredHighImpact.decision, 'deny');
+    assert.match(String(unanchoredHighImpact.reason || ''), /unanchored high-impact/i);
+
+    // Anchored high-impact command inside worktree asks human with worktree path explicitly named
+    const anchoredHighImpact = evaluateWorkerPreToolUse({
+      toolName: 'run_command',
+      toolArgs: { CommandLine: "cd '/repo/.butler-worktrees/wt1' && git reset --hard HEAD~1" },
+      worktreePath: '/repo/.butler-worktrees/wt1',
+      cwd: '/repo',
+      role: 'worker',
+      isolationMode: 'worktree',
+    });
+    assert.equal(anchoredHighImpact.decision, 'force_ask');
+    assert.match(String(anchoredHighImpact.reason || ''), /\/repo\/\.butler-worktrees\/wt1/);
+
+    // P1: Compound `git -C <wt> status && bun test` and /tmp main repo cwd MUST still anchor into worktree
+    const compoundGitC = evaluateWorkerPreToolUse({
+      toolName: 'run_command',
+      toolArgs: { CommandLine: "git -C '/tmp/main-repo/.butler-worktrees/wt1' status && bun test" },
+      worktreePath: '/tmp/main-repo/.butler-worktrees/wt1',
+      cwd: '/tmp/main-repo',
+      role: 'worker',
+      isolationMode: 'worktree',
+    });
+    assert.equal(compoundGitC.decision, 'allow');
+    assert.match(String((compoundGitC.overwrite as { CommandLine?: string })?.CommandLine || ''), /^cd '\/(?:private\/)?tmp\/main-repo\/\.butler-worktrees\/wt1' \|\| exit 1\n/);
+
+    // P2: Subdirectory relative cd inside auto-anchored worktree is allowed, not falsely rejected
+    const subdirCd = evaluateWorkerPreToolUse({
+      toolName: 'run_command',
+      toolArgs: { CommandLine: 'cd packages/api && git add .' },
+      worktreePath: '/repo/.butler-worktrees/wt1',
+      cwd: '/repo',
+      role: 'worker',
+      isolationMode: 'worktree',
+    });
+    assert.equal(subdirCd.decision, 'allow');
+    assert.match(String((subdirCd.overwrite as { CommandLine?: string })?.CommandLine || ''), /^cd '\/repo\/\.butler-worktrees\/wt1' \|\| exit 1\ncd packages\/api && git add \.$/);
+
+    // P2: `git -C <wt> rebase --continue` gets non-interactive GIT_EDITOR=true
+    const gitCRebase = evaluateWorkerPreToolUse({
+      toolName: 'run_command',
+      toolArgs: { CommandLine: "git -C '/repo/.butler-worktrees/wt1' rebase --continue" },
+      worktreePath: '/repo/.butler-worktrees/wt1',
+      cwd: '/repo/.butler-worktrees/wt1',
+      role: 'worker',
+      isolationMode: 'worktree',
+    });
+    assert.equal(gitCRebase.decision, 'allow');
+    assert.match(String((gitCRebase.overwrite as { CommandLine?: string })?.CommandLine || ''), /export GIT_EDITOR=true GIT_SEQUENCE_EDITOR=true/);
+
+    // P1: Main Chat archiving Space, modifying mainConversationId, or rotating with explicit newConversationId requires human confirmation
+    assert.equal(
+      evaluateButlerPreToolUse({
+        toolName: 'butler_space_update',
+        toolArgs: { spaceId: 'spc_1', archived: true },
+        dataDir,
+      }).decision,
+      'force_ask',
+    );
+    assert.equal(
+      evaluateButlerPreToolUse({
+        toolName: 'butler_space_update',
+        toolArgs: { spaceId: 'spc_1', mainConversationId: '' },
+        dataDir,
+      }).decision,
+      'force_ask',
+    );
+    assert.equal(
+      evaluateButlerPreToolUse({
+        toolName: 'butler_space_rotate',
+        toolArgs: { spaceId: 'spc_1', newConversationId: 'conv-other' },
+        dataDir,
+      }).decision,
+      'force_ask',
+    );
+
+    // P1/Opus/Astra: Subshell, brace block, then-clause, newline, pushd, ~/ $HOME expansion,
+    // git global flags before -C, restore/stash, redirect, sed -i, sudo rm, and /tmp mutating git MUST ALL be denied!
+    const escapeCases = [
+      '(cd /repo && git add . && git commit -m x)',
+      'npm test\ncd /repo\ngit commit -am x',
+      "cd '/repo/.butler-worktrees/wt1' && (cd /repo && git reset --hard)",
+      "cd '/repo/.butler-worktrees/wt1' && rm -rf /repo/src",
+      'cd /tmp/other-repo && git reset --hard HEAD',
+      'cd /private/tmp/other-repo && git reset --hard HEAD',
+      'git -C /tmp/other-repo push origin main',
+      'git --git-dir=/tmp/other-repo/.git push origin main',
+      'git --work-tree=/tmp/other-repo push origin main',
+      'git -c user.name=x -C /repo commit -am x',
+      'git --no-pager -C /repo commit -am x',
+      'git -C ~/proj commit -am x',
+      'cd ~/proj && git commit -am x',
+      'cd "$HOME/proj" && git commit -am x',
+      'cd ~/proj && git reset --hard',
+      '{ cd /repo; git commit -am x; }',
+      'if true; then cd /repo; git commit -am x; fi',
+      'git -C /repo restore .',
+      'echo ok\nrm -rf /repo/src',
+      'echo x > /repo/src/a.ts',
+      'sed -i "" "s/a/b/" /repo/src/a.ts',
+      'touch /repo/src/a.ts',
+      'tee /repo/src/a.ts',
+      'sudo rm -r /repo/src',
+      'cd /repo && \\\n  git commit -am x',
+      'git -C /repo \\\n  commit -am x',
+      'echo x>/repo/src/a.ts',
+      'echo x >| /repo/a.ts',
+      'cd -P /repo && git commit -am x',
+      'GIT_DIR=/repo/.git git commit -am x',
+      '/usr/bin/git -C /repo commit -am x',
+      'sed -Ei "" "s/a/b/" /repo/src/a.ts',
+      'cd ${HOME}/proj && git commit -am x',
+      'git -C ${HOME}/proj commit -am x',
+      'echo x > ${HOME}/a.ts',
+      'cp -t/repo a.txt',
+      'cp --target-directory /repo a.txt',
+    ];
+    for (const cmd of escapeCases) {
+      const res = evaluateWorkerPreToolUse({
+        toolName: 'run_command',
+        toolArgs: { CommandLine: cmd },
+        worktreePath: '/repo/.butler-worktrees/wt1',
+        cwd: '/repo/.butler-worktrees/wt1',
+        role: 'worker',
+        isolationMode: 'worktree',
+      });
+      assert.equal(res.decision, 'deny', `Expected deny for escape command: ${cmd} (got ${res.decision})`);
+    }
+    // Quoted ">" text and read-only `cp` from main repo into worktree MUST NOT be falsely denied!
+    assert.equal(
+      evaluateWorkerPreToolUse({
+        toolName: 'run_command',
+        toolArgs: { CommandLine: 'echo "> /etc/x"' },
+        worktreePath: '/repo/.butler-worktrees/wt1',
+        cwd: '/repo/.butler-worktrees/wt1',
+        role: 'worker',
+        isolationMode: 'worktree',
+      }).decision,
+      'allow',
+    );
+    assert.equal(
+      evaluateWorkerPreToolUse({
+        toolName: 'run_command',
+        toolArgs: { CommandLine: 'cp /repo/.env.local .' },
+        worktreePath: '/repo/.butler-worktrees/wt1',
+        cwd: '/repo/.butler-worktrees/wt1',
+        role: 'worker',
+        isolationMode: 'worktree',
+      }).decision,
+      'allow',
+    );
+    // Verifier cannot run `git restore .` or newline `rm`
+    assert.equal(
+      evaluateWorkerPreToolUse({
+        toolName: 'run_command',
+        toolArgs: { CommandLine: 'git restore .' },
+        worktreePath: '/repo/.butler-worktrees/wt1',
+        cwd: '/repo/.butler-worktrees/wt1',
+        role: 'verifier',
+        isolationMode: 'worktree',
+      }).decision,
+      'deny',
+    );
+    assert.equal(
+      evaluateWorkerPreToolUse({
+        toolName: 'run_command',
+        toolArgs: { CommandLine: 'echo ok\nrm -f a.txt' },
+        worktreePath: '/repo/.butler-worktrees/wt1',
+        cwd: '/repo/.butler-worktrees/wt1',
+        role: 'verifier',
+        isolationMode: 'worktree',
       }).decision,
       'deny',
     );
@@ -640,5 +925,69 @@ describe('Code-enforced Guardrails, Done Checks, Memory, Worktrees & Hook CLI', 
     );
     assert.ok(postCompact.injectSteps.some((s: any) => /<butler-state mode="full"/.test(s.systemMessage.systemMessage)));
     assert.ok(postCompact.injectSteps.some((s: any) => /Butler Rotation Notice/.test(s.systemMessage.systemMessage)));
+
+    // Deleting a Space records durable revoked_conversations tombstones so active worker hooks DENY immediately!
+    const engDel = new ButlerEngine(dataDir);
+    const delSpace = engDel.createSpace({ name: 'DeleteFenceSpace', folders: [workDir], mainConversationId: 'conv-del-main' });
+    const delTask = engDel.dispatchTask({ spaceId: delSpace.id, title: 'Active on delete', goal: 'Work', useWorktree: false });
+    engDel.markRunStarted(delTask.run!.id, 'conv-del-worker');
+    engDel.deleteSpace(delSpace.id);
+    engDel.close();
+
+    const revokedTool = runHook(
+      {
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-del-worker',
+        toolName: 'edit_file',
+        toolArgs: { Path: join(workDir, 'a.txt') },
+      },
+      env,
+    );
+    assert.equal(revokedTool.decision, 'deny');
+    assert.match(String(revokedTool.reason || ''), /was deleted/i);
+
+    const revokedAgent = runHook({ hookEventName: 'PreInvocation', conversationId: 'conv-del-worker', invocationNum: 0 }, env);
+    assert.ok(revokedAgent.injectSteps.some((s: any) => /<butler-stop-fence>/.test(s.systemMessage.systemMessage)));
+
+    // P2-2: User's own bound Main Chat must NOT be permanently locked out after deleting a Space!
+    const mainAfterDel = runHook(
+      {
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-del-main',
+        toolName: 'butler_space_create',
+        toolArgs: { name: 'FreshSpace' },
+      },
+      env,
+    );
+    assert.equal(mainAfterDel.decision, undefined);
+
+    // Opus P1: Verifier Stop hook ending without verdict MUST enqueue verifier_idle_without_verdict relay
+    const engV = new ButlerEngine(dataDir);
+    const vSpace = engV.createSpace({ name: 'VerifierStopSpace', folders: [workDir], mainConversationId: 'conv-v-main', verdictGateEnabled: true });
+    const vTask = engV.dispatchTask({ spaceId: vSpace.id, title: 'Check Verifier Stop', goal: 'Verify', useWorktree: false });
+    engV.markRunStarted(vTask.run!.id, 'conv-v-worker');
+    engV.recordWorkerReport({ taskId: vTask.task.id, runId: vTask.run!.id, status: 'ready', summary: 'Ready for verify' });
+    const vRun = engV.createVerifierRun(vTask.task.id);
+    engV.markRunStarted(vRun.id, 'conv-v-silent');
+    engV.close();
+
+    runHook(
+      {
+        hookEventName: 'Stop',
+        conversationId: 'conv-v-silent',
+        fullyIdle: true,
+        terminationReason: 'CANCELLED',
+      },
+      env,
+    );
+    const engVCheck = new ButlerEngine(dataDir);
+    try {
+      const relayRow = engVCheck.db
+        .prepare("SELECT payload_json FROM effects WHERE task_id = ? AND kind = 'relay_to_butler' ORDER BY id DESC LIMIT 1")
+        .get(vTask.task.id) as { payload_json: string } | null;
+      assert.ok(relayRow && /verifier_idle_without_verdict/.test(relayRow.payload_json), 'Verifier silent stop must enqueue relay');
+    } finally {
+      engVCheck.close();
+    }
   });
 });

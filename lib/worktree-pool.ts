@@ -87,6 +87,7 @@ export type WorktreeDiffResult =
       diffBytes: number;
       statSummary: string;
       patch: string;
+      patchError?: string;
     }
   | { ok: false; error: string };
 
@@ -124,11 +125,14 @@ export type ReleaseWorktreeResult =
   | { ok: true; removed: string; branch: string }
   | { ok: false; refused?: boolean; safety?: WorktreeSafety; error: string };
 
+const GIT_MAX_BUFFER_BYTES = 16 * 1024 * 1024; // 16 MiB so large diffs never silently truncate via ENOBUFS
+
 function runGit(cwd: string, args: string[], timeoutMs = 30000): string {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
     timeout: timeoutMs,
+    maxBuffer: GIT_MAX_BUFFER_BYTES,
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
@@ -414,7 +418,10 @@ export class WorktreePool {
     };
   }
 
-  inspectSafety(worktreePath: string, { landedSha = '' }: { landedSha?: string } = {}): WorktreeSafety {
+  inspectSafety(
+    worktreePath: string,
+    { landedSha = '', landedHeadSha = '' }: { landedSha?: string; landedHeadSha?: string } = {},
+  ): WorktreeSafety {
     if (!worktreePath || !existsSync(worktreePath)) {
       return { exists: false, dirty: false, unpushedCommits: 0, headSha: '' };
     }
@@ -426,8 +433,15 @@ export class WorktreePool {
     const dirty = statusRes.stdout.length > 0;
     const headSha = headRes.stdout;
 
-    if (!dirty && landedSha && (landedSha === headSha || landedSha.length >= 7)) {
-      return { exists: true, dirty: false, unpushedCommits: 0, headSha, landed: true };
+    if (!dirty && landedSha) {
+      const landedVerified =
+        landedSha === headSha ||
+        (Boolean(landedHeadSha) && landedHeadSha === headSha) ||
+        tryGit(worktreePath, ['merge-base', '--is-ancestor', headSha, landedSha], 5000).ok ||
+        (!landedHeadSha && landedSha.length >= 7 && tryGit(worktreePath, ['diff', '--quiet', headSha, landedSha], 5000).ok);
+      if (landedVerified) {
+        return { exists: true, dirty: false, unpushedCommits: 0, headSha, landed: true };
+      }
     }
 
     let unpushedCommits = 0;
@@ -459,6 +473,56 @@ export class WorktreePool {
       }
     }
     return { exists: true, dirty, unpushedCommits, headSha };
+  }
+
+  /**
+   * Resolve the effective comparison base commit for a task branch: uses `git merge-base <targetRef> <headRef>`
+   * so that after rebasing onto an updated target branch, diff/reviewTier/touchedFiles only reflect this task's own commits.
+   */
+  resolveEffectiveBaseSha(worktreePath: string, targetRef = '', headRef = 'HEAD', fallbackBaseSha = ''): string {
+    if (!worktreePath || !existsSync(worktreePath)) return fallbackBaseSha;
+    const cleanTarget = String(targetRef || '').trim();
+    if (cleanTarget) {
+      const mb = tryGit(worktreePath, ['merge-base', cleanTarget, headRef], 5000);
+      if (mb.ok && mb.stdout) return mb.stdout;
+    }
+    return fallbackBaseSha;
+  }
+
+  /**
+   * Fast-forward an untouched worktree (0 worker commits, clean working tree) to the latest targetRef commit
+   * right before a dependency-gated worker launches, so downstream tasks always see landed upstream changes.
+   */
+  fastForwardUntouchedWorktree(
+    worktreePath: string,
+    expectedBaseSha: string,
+    targetRef: string,
+  ): { ok: boolean; updated: boolean; newBaseSha: string } {
+    if (!worktreePath || !existsSync(worktreePath) || !expectedBaseSha || !targetRef) {
+      return { ok: false, updated: false, newBaseSha: expectedBaseSha };
+    }
+    const statusRes = tryGit(worktreePath, ['status', '--porcelain'], 5000);
+    if (!statusRes.ok || statusRes.stdout.length > 0) {
+      return { ok: true, updated: false, newBaseSha: expectedBaseSha };
+    }
+    const headRes = tryGit(worktreePath, ['rev-parse', 'HEAD'], 5000);
+    if (!headRes.ok || headRes.stdout !== expectedBaseSha) {
+      return { ok: true, updated: false, newBaseSha: expectedBaseSha };
+    }
+    const targetRes = tryGit(worktreePath, ['rev-parse', '--verify', `${targetRef}^{commit}`], 5000);
+    if (!targetRes.ok || !targetRes.stdout || targetRes.stdout === expectedBaseSha) {
+      return { ok: true, updated: false, newBaseSha: expectedBaseSha };
+    }
+    // Only fast-forward strictly forward along ancestry (never rewind or discard a diverged/custom baseRef)
+    const isAncestor = tryGit(worktreePath, ['merge-base', '--is-ancestor', expectedBaseSha, targetRes.stdout], 5000);
+    if (!isAncestor.ok) {
+      return { ok: true, updated: false, newBaseSha: expectedBaseSha };
+    }
+    const resetRes = tryGit(worktreePath, ['reset', '--hard', targetRes.stdout], 10000);
+    if (!resetRes.ok) {
+      return { ok: false, updated: false, newBaseSha: expectedBaseSha };
+    }
+    return { ok: true, updated: true, newBaseSha: targetRes.stdout };
   }
 
   inspectDiff(worktreePath: string, baseSha = '', { maxPatchBytes = 24000 }: { maxPatchBytes?: number } = {}): WorktreeDiffResult {
@@ -525,9 +589,12 @@ export class WorktreePool {
     }
 
     const patchRes = tryGit(worktreePath, ['diff', '--stat', compareBase], 10000);
-    const fullDiffRes = tryGit(worktreePath, ['diff', compareBase], 10000);
+    const fullDiffRes = tryGit(worktreePath, ['diff', compareBase], 15000);
     const rawPatch = fullDiffRes.ok ? fullDiffRes.stdout : '';
-    const diffBytes = Buffer.byteLength(rawPatch, 'utf8');
+    // Fail-safe: if reading the full diff failed (e.g. >16 MiB ENOBUFS or timeout), never treat it as 0 bytes
+    // so classifyReviewTier escalates to 'heavy' instead of silently downgrading to 'light'.
+    const patchError = fullDiffRes.ok ? undefined : fullDiffRes.stderr || 'Failed to read full diff output.';
+    const diffBytes = fullDiffRes.ok ? Buffer.byteLength(rawPatch, 'utf8') : GIT_MAX_BUFFER_BYTES;
     const patchPreview = rawPatch.length > maxPatchBytes ? `${rawPatch.slice(0, maxPatchBytes)}\n... (truncated)` : rawPatch;
 
     return {
@@ -543,6 +610,7 @@ export class WorktreePool {
       diffBytes,
       statSummary: patchRes.ok ? patchRes.stdout : '',
       patch: patchPreview,
+      ...(patchError ? { patchError } : {}),
     };
   }
 
@@ -618,10 +686,18 @@ export class WorktreePool {
     }
 
     const curBranch = tryGit(root, ['symbolic-ref', '--short', 'HEAD'], 3000);
-    const mainDirty = tryGit(root, ['status', '--porcelain'], 5000);
+    const mainDirty = tryGit(root, ['status', '--porcelain'], 10000);
     const isTargetCheckedOut = curBranch.ok && curBranch.stdout === targetRef;
 
-    if (isTargetCheckedOut && mainDirty.ok && mainDirty.stdout.length > 0) {
+    if (isTargetCheckedOut && !mainDirty.ok) {
+      return {
+        ok: false,
+        dirtyMain: true,
+        error: `Failed to verify main working tree status on "${targetRef}" (${mainDirty.stderr || 'git status error'}); refusing to merge to protect uncommitted work.`,
+      };
+    }
+
+    if (isTargetCheckedOut && mainDirty.stdout.length > 0) {
       return {
         ok: false,
         dirtyMain: true,
@@ -690,7 +766,12 @@ export class WorktreePool {
   release(
     repoPath: string,
     worktreePath: string,
-    { force = false, deleteBranch = false, landedSha = '' }: { force?: boolean; deleteBranch?: boolean; landedSha?: string } = {},
+    {
+      force = false,
+      deleteBranch = false,
+      landedSha = '',
+      landedHeadSha = '',
+    }: { force?: boolean; deleteBranch?: boolean; landedSha?: string; landedHeadSha?: string } = {},
   ): ReleaseWorktreeResult {
     const root = getGitRoot(repoPath);
     if (!root) return { ok: false, error: 'Not a git repository.' };
@@ -700,7 +781,7 @@ export class WorktreePool {
       return { ok: false, error: `Refusing to remove worktree outside ${WORKTREE_CONTAINER_DIR}: ${absTarget}` };
     }
 
-    const safety = this.inspectSafety(absTarget, { landedSha });
+    const safety = this.inspectSafety(absTarget, { landedSha, landedHeadSha });
     if (!force && (safety.dirty || safety.unpushedCommits > 0)) {
       return {
         ok: false,
@@ -719,7 +800,7 @@ export class WorktreePool {
     }
 
     if (deleteBranch && entry?.branch && entry.branch.startsWith('butler/')) {
-      tryGit(root, ['branch', force || landedSha ? '-D' : '-d', entry.branch], 10000);
+      tryGit(root, ['branch', force || safety.landed ? '-D' : '-d', entry.branch], 10000);
     }
     return { ok: true, removed: absTarget, branch: entry?.branch || '' };
   }
@@ -727,7 +808,10 @@ export class WorktreePool {
   sweepOrphans(
     repoPath: string,
     activeWorktreePaths: Iterable<string> = [],
-    { force = false, landedByPath = new Map<string, string>() }: { force?: boolean; landedByPath?: Map<string, string> } = {},
+    {
+      force = false,
+      landedByPath = new Map<string, string | { landedSha: string; landedHeadSha?: string }>(),
+    }: { force?: boolean; landedByPath?: Map<string, string | { landedSha: string; landedHeadSha?: string }> } = {},
   ): {
     removed: Array<{ worktreePath: string; name: string }>;
     skipped: Array<Record<string, unknown>>;
@@ -745,14 +829,21 @@ export class WorktreePool {
       if (name === '.gitignore' || name.startsWith('.')) continue;
       const candidate = canonicalPath(join(container, name));
       if (active.has(candidate)) continue;
-      const landedSha = landedByPath.get(candidate) || '';
-      const safety = this.inspectSafety(candidate, { landedSha });
+      const rawLanded = landedByPath.get(candidate);
+      const landedSha = typeof rawLanded === 'string' ? rawLanded : rawLanded?.landedSha || '';
+      const landedHeadSha = typeof rawLanded === 'string' ? '' : rawLanded?.landedHeadSha || '';
+      const safety = this.inspectSafety(candidate, { landedSha, landedHeadSha });
       if (!force && (safety.dirty || safety.unpushedCommits > 0)) {
         skippedDirty.push({ path: candidate, name: basename(candidate), ...safety });
         continue;
       }
       try {
-        const res = this.release(root, candidate, { force, deleteBranch: Boolean(landedSha || force), landedSha });
+        const res = this.release(root, candidate, {
+          force,
+          deleteBranch: Boolean(safety.landed || force),
+          landedSha,
+          landedHeadSha,
+        });
         if (res.ok) removed.push({ worktreePath: candidate, name: basename(candidate) });
         else skippedDirty.push({ path: candidate, name: basename(candidate), error: res.error || 'refused' });
       } catch (err) {

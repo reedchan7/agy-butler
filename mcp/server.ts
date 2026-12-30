@@ -4,9 +4,10 @@
  * Exposes cohesive Butler domain tools backed by the single SQLite WAL store.
  */
 import { createInterface } from 'node:readline';
-import { ButlerEngine, MODEL_PRESETS } from '../lib/engine.ts';
+import { ButlerEngine, resolveSpaceModels } from '../lib/engine.ts';
 import { AntigravityHostClient } from '../lib/host-client.ts';
-import { resolveDataDir } from '../lib/paths.ts';
+import { resolveAppDataDir, resolveDataDir } from '../lib/paths.ts';
+import { peekConversationActivity } from '../lib/transcript-peek.ts';
 import type { ModelPreset } from '../lib/types.ts';
 
 function parseDataDirArg(argv: string[]): string {
@@ -23,7 +24,7 @@ function parseDataDirArg(argv: string[]): string {
 }
 
 const cliDataDir = parseDataDirArg(process.argv.slice(2));
-const dataDir = cliDataDir || resolveDataDir();
+const dataDir = resolveDataDir({ explicitDir: cliDataDir });
 const engine = new ButlerEngine(dataDir);
 const hostClient = new AntigravityHostClient();
 
@@ -58,6 +59,8 @@ const TOOLS = [
         folders: { type: 'array', items: { type: 'string' }, description: 'Absolute folder paths owned by this Space.' },
         policyMode: { type: 'string', enum: ['manual', 'observe', 'auto'], description: 'Intake policy mode (default manual).' },
         modelPreset: { type: 'string', enum: ['fast', 'balanced', 'ultimate'], description: 'Coordinator/worker/verifier tier preset (default balanced).' },
+        coordinatorModel: { type: 'string', description: 'Optional exact Antigravity modelId for the Coordinator (empty = preset default).' },
+        workerModel: { type: 'string', description: 'Optional exact Antigravity modelId for Threads (empty = preset default).' },
         maxWorkers: { type: 'integer', minimum: 1, maximum: 20, description: 'Concurrent worker slot limit (default 6).' },
         verdictGateEnabled: { type: 'boolean', description: 'Require independent verifier verdict before closing completed tasks.' },
         defaultBaseRef: { type: 'string', description: 'Default Git base ref for new worktrees (e.g. main).' },
@@ -107,6 +110,8 @@ const TOOLS = [
         mainConversationId: { type: 'string' },
         policyMode: { type: 'string', enum: ['manual', 'observe', 'auto'] },
         modelPreset: { type: 'string', enum: ['fast', 'balanced', 'ultimate'] },
+        coordinatorModel: { type: 'string', description: 'Optional exact Antigravity modelId for the Coordinator (empty = preset default).' },
+        workerModel: { type: 'string', description: 'Optional exact Antigravity modelId for Threads (empty = preset default).' },
         maxWorkers: { type: 'integer', minimum: 1, maximum: 20 },
         verdictGateEnabled: { type: 'boolean' },
         defaultBaseRef: { type: 'string' },
@@ -116,7 +121,8 @@ const TOOLS = [
         addFolderPrimary: { type: 'boolean', description: 'Mark addFolder as primary repo folder.' },
         removeFolder: { type: 'string', description: 'Absolute folder path to remove from this Space.' },
         paused: { type: 'boolean', description: 'Pause (true) or resume (false) the Space; resume disables expired one-shot routines.' },
-        stopActiveWorkers: { type: 'boolean', description: 'When pausing, also stop currently running worker threads.' },
+        archived: { type: 'boolean', description: 'Archive (true) or restore (false) the Space.' },
+        stopActiveWorkers: { type: 'boolean', description: 'When pausing or archiving, also stop currently running worker threads.' },
       },
     },
   },
@@ -152,7 +158,8 @@ const TOOLS = [
         scope: { type: 'string', description: 'Optional module/file boundaries and constraints.' },
         slug: { type: 'string', description: 'Optional ASCII branch/worktree slug prefix.' },
         track: { type: 'string', enum: ['thread', 'subagent'], description: 'Execution track (default thread).' },
-        modelTier: { type: 'string', enum: ['flash_lite', 'flash', 'pro'], description: 'Override worker model tier.' },
+        modelTier: { type: 'string', enum: ['flash_lite', 'flash', 'pro'], description: 'Fallback model tier when Space has no explicit workerModel.' },
+        modelId: { type: 'string', description: 'Optional exact Antigravity modelId override (defaults to Space workerModel).' },
         priority: { type: 'integer', description: 'Higher values sort earlier in queues.' },
         isolationMode: {
           type: 'string',
@@ -222,17 +229,18 @@ const TOOLS = [
   },
   {
     name: 'butler_task_land',
-    title: 'Preview or Land Task Branch',
+    title: 'Preview, Rebase, or Land Task Branch',
     description:
-      'Preview merge conflicts zero-mutation via git merge-tree (action="preview") or cleanly land a task branch onto targetRef and clean up its worktree (action="merge", requires human approval).',
+      'Preview merge conflicts zero-mutation via git merge-tree (action="preview"), send a rebase-and-reverify instruction to resolve conflicts (action="rebase"), or cleanly land a task branch onto targetRef and clean up its worktree (action="merge", requires human approval).',
     inputSchema: {
       type: 'object',
       required: ['taskId'],
       properties: {
         taskId: { type: 'string' },
-        action: { type: 'string', enum: ['preview', 'merge'], description: 'preview (default, read-only conflict check) or merge (lands branch onto targetRef).' },
+        action: { type: 'string', enum: ['preview', 'merge', 'rebase'], description: 'preview (default, read-only conflict check), rebase (instruct worker to rebase onto latest targetRef), or merge (lands branch onto targetRef).' },
         strategy: { type: 'string', enum: ['squash', 'merge'], description: 'Landing strategy (default squash).' },
         targetRef: { type: 'string', description: 'Target Git branch (defaults to task targetRef/baseRef).' },
+        expectedHeadSha: { type: 'string', description: 'Optional branch HEAD SHA pinned from preview to guard against concurrent commits.' },
         commitMessage: { type: 'string', description: 'Optional commit message for squash/merge landing.' },
         cleanupWorktree: { type: 'boolean', description: 'Remove worktree and butler/* branch after clean merge (default true).' },
       },
@@ -579,6 +587,8 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
         folders: args.folders || [],
         policyMode: args.policyMode || 'manual',
         modelPreset: args.modelPreset || 'balanced',
+        coordinatorModel: args.coordinatorModel || '',
+        workerModel: args.workerModel || '',
         maxWorkers: args.maxWorkers ?? 6,
         verdictGateEnabled: Boolean(args.verdictGateEnabled),
         defaultBaseRef: args.defaultBaseRef || '',
@@ -640,6 +650,17 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
         expiredOneShots = res.expiredOneShots;
         stoppedWorkers = res.stoppedWorkers || 0;
       }
+      if (typeof args.archived === 'boolean') {
+        if (args.archived) {
+          const res = engine.archiveSpace(args.spaceId, {
+            stopActiveWorkers: args.stopActiveWorkers !== false,
+          });
+          space = res.space;
+          stoppedWorkers += res.stoppedWorkers;
+        } else {
+          space = engine.restoreSpace(args.spaceId);
+        }
+      }
       return okResult(`Updated Space ${space.id}.`, { space, expiredOneShots, stoppedWorkers });
     }
 
@@ -654,11 +675,11 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
 
       const shouldSpawn = !newConversationId && args.spawnNewConversation !== false && hostClient.isConfigured();
       if (shouldSpawn) {
-        const preset = MODEL_PRESETS[space.modelPreset as ModelPreset] || MODEL_PRESETS.balanced;
+        const models = resolveSpaceModels(space);
         const created = await hostClient.createConversation({
           projectId: space.projectId || process.env.ANTIGRAVITY_PROJECT_ID || '',
           title: `${space.name} · Butler`,
-          model: preset.coordinator,
+          model: models.coordinator,
           tags: ['butler', 'butler:main', `butler:space:${space.id}`],
         });
         newConversationId = created.conversationId || created.id || '';
@@ -718,6 +739,7 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
         slug: args.slug || '',
         track: args.track || 'thread',
         modelTier: args.modelTier,
+        modelId: args.modelId || '',
         priority: args.priority ?? 0,
         isolationMode: args.isolationMode,
         baseRef: args.baseRef || '',
@@ -748,7 +770,13 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
       const task = engine.getTask(args.taskId);
       if (!task) return errResult('NOT_FOUND', `Task not found: ${args.taskId}`);
       const events = engine.getTaskEvents(args.taskId, 20);
-      return okResult(`Task ${task.id} (${task.stage}): ${task.title}`, { ...task, events });
+      const appData = resolveAppDataDir();
+      const activeConv =
+        task.verdictStatus === 'pending' && task.latestVerifierRun?.conversationId
+          ? task.latestVerifierRun.conversationId
+          : task.latestRun?.conversationId || '';
+      const liveActivity = activeConv ? peekConversationActivity(appData, activeConv, { maxActions: 5 }) : null;
+      return okResult(`Task ${task.id} (${task.stage}): ${task.title}`, { ...task, events, liveActivity });
     }
 
     case 'butler_task_diff': {
@@ -761,18 +789,28 @@ async function handleToolCall(name: string, args: Record<string, any> = {}) {
     }
 
     case 'butler_task_land': {
-      const action = (args.action || 'preview') as 'preview' | 'merge';
+      const action = String(args.action || 'preview');
+      if (action === 'rebase') {
+        const res = engine.requestTaskRebase(args.taskId, {
+          targetRef: args.targetRef || '',
+        });
+        return okResult(
+          `Queued rebase-and-reverify instruction on ${args.taskId} onto ${res.targetRef}.`,
+          { ok: true, action: 'rebase', ...res },
+        );
+      }
       const res = engine.landTask(args.taskId, {
-        action,
+        action: action as 'preview' | 'merge',
         strategy: args.strategy || 'squash',
         targetRef: args.targetRef || '',
+        expectedHeadSha: args.expectedHeadSha || '',
         commitMessage: args.commitMessage || '',
         cleanupWorktree: args.cleanupWorktree !== false,
       });
       const text =
         res.action === 'preview'
           ? `Merge preview for ${args.taskId} -> ${res.targetRef}: cleanMerge=${res.cleanMerge}, conflicts=${res.conflictFiles.length}, dirty=${res.dirty}.`
-          : `Landed ${args.taskId} onto ${res.targetRef} at ${String(res.landedSha || '').slice(0, 8)}.`;
+          : `Landed ${args.taskId} onto ${res.targetRef} at ${String(res.landedSha || '').slice(0, 8)}${res.invalidatedSiblings?.length ? ` (${res.invalidatedSiblings.length} sibling task(s) now have conflicts)` : ''}.`;
       return okResult(text, res);
     }
 

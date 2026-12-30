@@ -65,6 +65,8 @@ export interface Space {
   mainConversationId: string;
   policyMode: PolicyMode;
   modelPreset: ModelPreset;
+  coordinatorModel: string;
+  workerModel: string;
   maxWorkers: number;
   mutedKinds: string[];
   verdictGateEnabled: boolean;
@@ -77,6 +79,13 @@ export interface Space {
   updatedAtMs: number;
   folders: SpaceFolder[];
   verifiedPrimaryFolder: string;
+}
+
+export interface AvailableModel {
+  id: string;
+  label: string;
+  tag?: string;
+  remainingFraction?: number;
 }
 
 export interface SlotStats {
@@ -205,6 +214,7 @@ export interface Task {
   scope: string;
   track: TaskTrack;
   modelTier: ModelTier;
+  modelId: string;
   priority: number;
   stage: TaskStage;
   outcome: TaskOutcome | null;
@@ -355,6 +365,26 @@ export interface MemorySearchHit {
   match: 'fts' | 'scan';
 }
 
+export interface LiveActivityAction {
+  step: number;
+  tool: string;
+  target: string;
+  createdAt: string;
+}
+
+export interface LiveActivitySnapshot {
+  available: boolean;
+  conversationId: string;
+  model: string;
+  stepCount: number;
+  lastEventAtMs: number;
+  contextTokens: number;
+  outputTokens: number;
+  currentAction: string;
+  recentActions: LiveActivityAction[];
+  lastAssistantSnippet: string;
+}
+
 export interface HostClientLike {
   isConfigured(): boolean;
   createConversation(opts: {
@@ -373,4 +403,5 @@ export interface HostClientLike {
   ): Promise<unknown>;
   updateConversation(conversationId: string, annotations: Record<string, unknown>): Promise<unknown>;
   deleteConversation?(conversationId: string): Promise<unknown>;
+  listModels?(): Promise<AvailableModel[]>;
 }

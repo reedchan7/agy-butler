@@ -9,7 +9,7 @@
  * 3. Sets 0755 permissions on entry scripts and runs `agy plugin validate --strict`.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -92,8 +92,11 @@ async function main(): Promise<void> {
 
   const parentDir = dirname(target);
   mkdirSync(parentDir, { recursive: true });
-  const staging = `${target}.staging-${process.pid}-${Date.now()}`;
-  const backup = `${target}.prev-${process.pid}-${Date.now()}`;
+  // Stage outside ~/.gemini/config/plugins/ so Antigravity's live plugin watcher
+  // never creates phantom plugin_data/agy-butler.staging-* folders during validation.
+  const stagingRoot = join(homedir(), '.gemini');
+  const staging = join(stagingRoot, `.agy-butler-staging-${process.pid}-${Date.now()}`);
+  const backup = join(stagingRoot, `.agy-butler-prev-${process.pid}-${Date.now()}`);
   mkdirSync(staging, { recursive: true });
 
   try {
@@ -132,20 +135,42 @@ async function main(): Promise<void> {
       execFileSync('agy', ['plugin', 'validate', '--strict', staging], { stdio: 'inherit' });
     }
 
+    const moveDirSafe = (srcDir: string, destDir: string): void => {
+      try {
+        renameSync(srcDir, destDir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EXDEV') {
+          cpSync(srcDir, destDir, { recursive: true });
+          rmSync(srcDir, { recursive: true, force: true });
+          return;
+        }
+        throw err;
+      }
+    };
+
     const hadExisting = existsSync(target);
     if (hadExisting) {
-      renameSync(target, backup);
+      moveDirSafe(target, backup);
     }
     try {
-      renameSync(staging, target);
+      moveDirSafe(staging, target);
     } catch (swapErr) {
       if (hadExisting && existsSync(backup) && !existsSync(target)) {
-        renameSync(backup, target);
+        moveDirSafe(backup, target);
       }
       throw swapErr;
     }
     if (existsSync(backup)) {
       rmSync(backup, { recursive: true, force: true });
+    }
+    // Remove any legacy phantom plugin_data/agy-butler.staging-* folders created by older installs
+    const pluginDataParent = join(homedir(), '.gemini', 'antigravity', 'plugin_data');
+    if (existsSync(pluginDataParent)) {
+      for (const name of readdirSync(pluginDataParent)) {
+        if (name.startsWith('agy-butler.staging-')) {
+          rmSync(join(pluginDataParent, name), { recursive: true, force: true });
+        }
+      }
     }
   } catch (err) {
     if (existsSync(staging)) {
