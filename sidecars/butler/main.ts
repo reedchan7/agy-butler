@@ -13,10 +13,12 @@ import { createServer, type Server } from 'node:http';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { ButlerEngine, MODEL_PRESETS } from '../../lib/engine.ts';
+import { readConversationMessages } from '../../lib/chat-stream.ts';
+import { ButlerEngine, resolveSpaceModels } from '../../lib/engine.ts';
 import { AntigravityHostClient } from '../../lib/host-client.ts';
 import { resolveAppDataDir, resolveDataDir } from '../../lib/paths.ts';
-import type { HostClientLike, ModelPreset } from '../../lib/types.ts';
+import { peekConversationActivity } from '../../lib/transcript-peek.ts';
+import type { HostClientLike, LiveActivitySnapshot } from '../../lib/types.ts';
 import { ButlerWatchdog } from '../../lib/watchdog.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -29,6 +31,8 @@ const WATCHED_BACKEND_FILES = [
   join(__dirname, '..', '..', 'lib', 'memory.ts'),
   join(__dirname, '..', '..', 'lib', 'runaway-guard.ts'),
   join(__dirname, '..', '..', 'lib', 'done-checks.ts'),
+  join(__dirname, '..', '..', 'lib', 'transcript-peek.ts'),
+  join(__dirname, '..', '..', 'lib', 'chat-stream.ts'),
 ];
 
 const STATIC_FILES: Record<string, [string, string]> = {
@@ -44,9 +48,45 @@ function readAsset(filename: string): string {
   return readFileSync(join(__dirname, filename), 'utf8');
 }
 
-function renderIndexHtml(viewMode: 'full' | 'aux'): string {
+function sanitizeLocaleAttr(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/\..*$/, '')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 24);
+}
+
+function detectServerLocales(acceptLanguage?: string): { ideLocale: string; hostLocale: string } {
+  let ideLocale =
+    String(process.env.AGY_BUTLER_LOCALE || '').trim() ||
+    String(process.env.ANTIGRAVITY_LOCALE || '').trim();
+  if (!ideLocale && process.env.VSCODE_NLS_CONFIG) {
+    try {
+      const parsed = JSON.parse(process.env.VSCODE_NLS_CONFIG) as { locale?: string };
+      if (parsed?.locale) ideLocale = String(parsed.locale).trim();
+    } catch {
+      // ignore malformed VSCODE_NLS_CONFIG
+    }
+  }
+  const acceptFirst = String(acceptLanguage || '')
+    .split(',')[0]
+    ?.split(';')[0]
+    ?.trim();
+  const envLang = String(process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || '').trim();
+  const hostLocale = ideLocale || acceptFirst || (envLang && envLang !== 'C' && envLang !== 'POSIX' ? envLang : '');
+  return {
+    ideLocale: sanitizeLocaleAttr(ideLocale),
+    hostLocale: sanitizeLocaleAttr(hostLocale),
+  };
+}
+
+function renderIndexHtml(viewMode: 'full' | 'aux', acceptLanguage?: string): string {
   const html = readAsset('index.html');
-  return html.replace(/<html\b([^>]*)>/i, `<html$1 data-view="${viewMode === 'full' ? 'full' : 'aux'}">`);
+  const { ideLocale, hostLocale } = detectServerLocales(acceptLanguage);
+  const attrs = [`data-view="${viewMode === 'full' ? 'full' : 'aux'}"`];
+  if (ideLocale) attrs.push(`data-ide-locale="${ideLocale}"`);
+  if (hostLocale) attrs.push(`data-host-locale="${hostLocale}"`);
+  return html.replace(/<html\b([^>]*)>/i, `<html$1 ${attrs.join(' ')}>`);
 }
 
 function mtimeOf(filePath: string): number {
@@ -57,12 +97,17 @@ function mtimeOf(filePath: string): number {
   }
 }
 
-function watchBackendForRestart(): void {
+function watchBackendForRestart(onBeforeRestart?: () => void): void {
   const initial = WATCHED_BACKEND_FILES.map((f) => mtimeOf(f));
   const timer = setInterval(() => {
     for (let i = 0; i < WATCHED_BACKEND_FILES.length; i++) {
       if (mtimeOf(WATCHED_BACKEND_FILES[i]) !== initial[i]) {
         console.log('[agy-butler] backend updated on disk, exiting for supervisor restart');
+        try {
+          onBeforeRestart?.();
+        } catch {
+          // best-effort lease release before supervisor restart
+        }
         process.exit(0);
       }
     }
@@ -70,12 +115,12 @@ function watchBackendForRestart(): void {
   timer.unref();
 }
 
-function buildLandedByPathMap(engine: ButlerEngine): Map<string, string> {
-  const map = new Map<string, string>();
+function buildLandedByPathMap(engine: ButlerEngine): Map<string, { landedSha: string; landedHeadSha: string }> {
+  const map = new Map<string, { landedSha: string; landedHeadSha: string }>();
   const ended = engine.listTasks('', { includeEnded: true, limit: 500 });
   for (const t of ended) {
     if (t.worktreePath && t.landedSha) {
-      map.set(t.worktreePath, t.landedSha);
+      map.set(t.worktreePath, { landedSha: t.landedSha, landedHeadSha: t.headSha || '' });
     }
   }
   return map;
@@ -87,26 +132,231 @@ export type ApiHandler = (data: Record<string, any>) => Promise<unknown>;
 export function createButlerApiHandlers(
   engine: ButlerEngine,
   hostClient: HostClientLike,
-  { configProvider = () => ({}) }: { configProvider?: () => { projectId?: string; conversationId?: string } } = {},
+  {
+    configProvider = () => ({}),
+    isSidecar = false,
+  }: { configProvider?: () => { projectId?: string; conversationId?: string }; isSidecar?: boolean } = {},
 ): Record<string, ApiHandler> {
+  const mainChatInitLocks = new Map<string, Promise<{ conversationId: string; spawned: boolean }>>();
+
   return {
+    'GET /api/models': async () => {
+      const models = hostClient?.listModels ? await hostClient.listModels() : [];
+      const fallback = [
+        { id: 'pro', label: 'Pro (Default)' },
+        { id: 'flash', label: 'Flash (Default)' },
+        { id: 'flash_lite', label: 'Flash Lite' },
+      ];
+      return { ok: true, models: models.length > 0 ? models : fallback };
+    },
+
     'GET /api/overview': async (data) => {
       const cfg = configProvider() || {};
       const convId = String(data.conversationId || cfg.conversationId || '');
       const binding = convId ? engine.findSpaceByConversation(convId) : null;
       const ov = engine.getOverview({ spaceId: String(data.spaceId || ''), compact: false });
+      const appData = resolveAppDataDir();
+      const liveByTask: Record<string, LiveActivitySnapshot> = {};
+      for (const s of ov.spaces) {
+        for (const t of s.tasks) {
+          if (t.stage === 'ended' || !('latestRun' in t)) continue;
+          const activeConv =
+            t.verdictStatus === 'pending' && t.latestVerifierRun?.conversationId
+              ? t.latestVerifierRun.conversationId
+              : t.stage === 'working' && t.latestRun?.conversationId
+                ? t.latestRun.conversationId
+                : '';
+          if (activeConv) {
+            const snap = peekConversationActivity(appData, activeConv, { maxActions: 3 });
+            if (snap) liveByTask[t.id] = snap;
+          }
+        }
+      }
+      const archivedSpaces =
+        data.includeArchived === '1' || data.includeArchived === 'true'
+          ? engine.listSpaces({ includeArchived: true }).filter((s) => Boolean(s.archivedAtMs))
+          : [];
       const payload = {
         ...ov,
+        archivedSpaces,
+        liveByTask,
         hostConnected: Boolean(hostClient?.isConfigured()),
         currentConversationId: convId,
         boundSpaceId: binding?.space?.id || '',
         boundRole: binding?.role || '',
       };
-      const signature = createHash('sha1')
-        .update(JSON.stringify({ ...payload, generatedAt: '', watchdogLease: ov.watchdogLease ? { alive: ov.watchdogLease.alive } : null }))
-        .digest('hex')
-        .slice(0, 12);
-      return { ...payload, signature };
+      // Keep structural signature independent from volatile live transcript telemetry and run heartbeat timestamps
+      // so active workers ticking activity never trigger unnecessary full DOM rebuilds.
+      const stripRunHeartbeats = (t: any) =>
+        t && typeof t === 'object'
+          ? {
+              ...t,
+              latestRun: t.latestRun ? { ...t.latestRun, lastActivityAtMs: 0, updatedAtMs: 0 } : t.latestRun,
+              latestVerifierRun: t.latestVerifierRun
+                ? { ...t.latestVerifierRun, lastActivityAtMs: 0, updatedAtMs: 0 }
+                : t.latestVerifierRun,
+            }
+          : t;
+      const stablePayload = {
+        ...payload,
+        liveByTask: undefined,
+        generatedAt: '',
+        watchdogLease: ov.watchdogLease ? { alive: ov.watchdogLease.alive } : null,
+        needsMe: Array.isArray(ov.needsMe) ? ov.needsMe.map(stripRunHeartbeats) : ov.needsMe,
+        activeThreads: Array.isArray(ov.activeThreads) ? ov.activeThreads.map(stripRunHeartbeats) : ov.activeThreads,
+        spaces: ov.spaces.map((s) => ({
+          ...s,
+          tasks: Array.isArray(s.tasks) ? s.tasks.map(stripRunHeartbeats) : s.tasks,
+        })),
+      };
+      const signature = createHash('sha1').update(JSON.stringify(stablePayload)).digest('hex').slice(0, 12);
+      const liveSignature = createHash('sha1').update(JSON.stringify(liveByTask)).digest('hex').slice(0, 12);
+      return { ...payload, signature, liveSignature };
+    },
+
+    'GET /api/task/live': async (data) => {
+      if (!data.taskId) throw new Error('taskId is required.');
+      const task = engine.getTask(String(data.taskId));
+      if (!task) throw new Error(`Task not found: ${data.taskId}`);
+      const appData = resolveAppDataDir();
+      const workerLive = task.latestRun?.conversationId
+        ? peekConversationActivity(appData, task.latestRun.conversationId, { maxActions: 6 })
+        : null;
+      const verifierLive = task.latestVerifierRun?.conversationId
+        ? peekConversationActivity(appData, task.latestVerifierRun.conversationId, { maxActions: 6 })
+        : null;
+      return { ok: true, taskId: task.id, workerLive, verifierLive };
+    },
+
+    'GET /api/chat/messages': async (data) => {
+      const appData = resolveAppDataDir();
+      let convId = String(data.conversationId || '');
+      let roleHint: 'main_chat' | 'worker' | 'verifier' = 'main_chat';
+      if (!convId && data.taskId) {
+        const t = engine.getTask(String(data.taskId));
+        if (!t) throw new Error(`Task not found: ${data.taskId}`);
+        if (data.view === 'verifier' && t.latestVerifierRun?.conversationId) {
+          convId = t.latestVerifierRun.conversationId;
+          roleHint = 'verifier';
+        } else {
+          convId = t.latestRun?.conversationId || '';
+          roleHint = 'worker';
+        }
+      } else if (!convId && data.spaceId) {
+        const sp = engine.getSpace(String(data.spaceId));
+        if (!sp) throw new Error(`Space not found: ${data.spaceId}`);
+        convId = sp.mainConversationId || '';
+        roleHint = 'main_chat';
+      }
+
+      const snap = readConversationMessages(appData, convId, { roleHint });
+      let runState = '';
+      if (convId && hostClient?.isConfigured()) {
+        try {
+          const conv = (await hostClient.getConversation(convId)) as Record<string, any>;
+          runState = String(conv?.state?.runState || conv?.conversation?.state?.runState || '');
+        } catch {
+          // ignore transient host lookup error
+        }
+      }
+      return {
+        ok: true,
+        ...snap,
+        runState,
+        isRunning: runState === 'RUN_STATE_RUNNING',
+      };
+    },
+
+    'POST /api/chat/send': async (data) => {
+      const spaceId = String(data.spaceId || '');
+      const message = String(data.message || '').trim();
+      if (!spaceId) throw new Error('spaceId is required.');
+      if (!message) throw new Error('message is required.');
+      const space = engine.getSpace(spaceId);
+      if (!space) throw new Error(`Space not found: ${spaceId}`);
+      if (!hostClient?.isConfigured()) {
+        throw new Error('Antigravity host connection is unavailable in standalone mode.');
+      }
+
+      const models = resolveSpaceModels(space);
+      const chosenModel = String(data.model || models.coordinator || 'pro');
+      let mainConvId = space.mainConversationId || '';
+      let spawned = false;
+
+      if (!mainConvId) {
+        let inflight = mainChatInitLocks.get(space.id);
+        if (!inflight) {
+          inflight = (async () => {
+            const latest = engine.getSpace(space.id);
+            if (!latest) throw new Error(`Space not found: ${space.id}`);
+            if (latest.mainConversationId) {
+              return { conversationId: latest.mainConversationId, spawned: false };
+            }
+            const created = await hostClient.createConversation({
+              projectId: latest.projectId || process.env.ANTIGRAVITY_PROJECT_ID || undefined,
+              title: `${latest.name} · Butler`,
+              model: chosenModel,
+              tags: ['butler', 'butler:main', `butler:space:${latest.id}`],
+            });
+            const cid = created.conversationId || created.id || '';
+            if (!cid) throw new Error('Failed to spawn Main Chat conversation.');
+            const after = engine.getSpace(latest.id);
+            if (after?.mainConversationId) {
+              try {
+                await hostClient.updateConversation(cid, { archived: true });
+              } catch {
+                // best-effort cleanup of duplicate
+              }
+              return { conversationId: after.mainConversationId, spawned: false };
+            }
+            engine.updateSpace(latest.id, { mainConversationId: cid });
+            return { conversationId: cid, spawned: true };
+          })().finally(() => {
+            mainChatInitLocks.delete(space.id);
+          });
+          mainChatInitLocks.set(space.id, inflight);
+        }
+        const resolved = await inflight;
+        mainConvId = resolved.conversationId;
+        spawned = resolved.spawned;
+      }
+
+      await hostClient.sendMessage(mainConvId, message, {
+        title: `User Message: ${space.name}`,
+        asUser: isSidecar,
+        model: isSidecar ? chosenModel : undefined,
+        projectId: space.projectId || undefined,
+      });
+
+      return { ok: true, conversationId: mainConvId, spawned };
+    },
+
+    'POST /api/thread/reply': async (data) => {
+      const taskId = String(data.taskId || '');
+      const message = String(data.message || '').trim();
+      if (!taskId) throw new Error('taskId is required.');
+      if (!message) throw new Error('message is required.');
+      const task = engine.getTask(taskId);
+      if (!task) throw new Error(`Task not found: ${taskId}`);
+
+      if (task.stage === 'needs_answer' || task.stage === 'needs_approval') {
+        const updated = engine.answerHumanQuestion(taskId, message);
+        return { ok: true, mode: 'answer', task: updated };
+      }
+      if (task.stage === 'ended') {
+        const retried = engine.retryTask(taskId, { instruction: message });
+        return { ok: true, mode: 'retry', task: retried.task };
+      }
+      if (task.latestRun?.conversationId) {
+        const updated = engine.sendToTask(taskId, message, { reason: 'user_reply', humanPriority: true });
+        return { ok: true, mode: 'send', task: updated };
+      }
+      if (task.stage === 'queued') {
+        const updated = engine.appendQueuedInstruction(taskId, message);
+        return { ok: true, mode: 'queued_append', task: updated };
+      }
+      const retried = engine.retryTask(taskId, { instruction: message });
+      return { ok: true, mode: 'retry', task: retried.task };
     },
 
     'GET /api/task/diff': async (data) => {
@@ -151,6 +401,8 @@ export function createButlerApiHandlers(
         folders,
         policyMode: data.policyMode || 'manual',
         modelPreset: data.modelPreset || 'balanced',
+        coordinatorModel: data.coordinatorModel || '',
+        workerModel: data.workerModel || '',
         maxWorkers: data.maxWorkers ?? 6,
         verdictGateEnabled: Boolean(data.verdictGateEnabled),
         defaultBaseRef: data.defaultBaseRef || '',
@@ -164,24 +416,35 @@ export function createButlerApiHandlers(
         hostClient?.isConfigured();
 
       if (wantSpawn) {
-        const preset = MODEL_PRESETS[space.modelPreset as ModelPreset] || MODEL_PRESETS.balanced;
+        const models = resolveSpaceModels(space);
         const created = await hostClient.createConversation({
           projectId: space.projectId || undefined,
           title: `${space.name} · Butler`,
-          model: preset.coordinator,
+          model: models.coordinator,
           tags: ['butler', 'butler:main', `butler:space:${space.id}`],
         });
         mainConversationId = created.conversationId || created.id || '';
         if (mainConversationId) {
           try {
+            // Bind BEFORE kickoff so Turn 1 BeforeAgent immediately receives <butler-space-context>
+            const bound = engine.updateSpace(space.id, { mainConversationId });
             await hostClient.sendMessage(
               mainConversationId,
               `Initialized Butler Main Chat for Space "${space.name}" (${space.id}). Acknowledge briefly and stand ready for tasks.`,
-              { title: `Space Init: ${space.name}`, asUser: false, projectId: space.projectId || undefined },
+              {
+                title: `Space Init: ${space.name}`,
+                asUser: isSidecar,
+                model: isSidecar ? models.coordinator : undefined,
+                projectId: space.projectId || undefined,
+              },
             );
-            const bound = engine.updateSpace(space.id, { mainConversationId });
             return { space: bound };
           } catch (err) {
+            try {
+              engine.updateSpace(space.id, { mainConversationId: '' });
+            } catch {
+              // ignore rollback errors
+            }
             try {
               await hostClient.updateConversation(mainConversationId, { archived: true });
             } catch {
@@ -220,6 +483,35 @@ export function createButlerApiHandlers(
       });
     },
 
+    'POST /api/space/archive': async (data) => {
+      if (!data.spaceId) throw new Error('spaceId is required.');
+      if (data.restore) {
+        return { space: engine.restoreSpace(String(data.spaceId)), stoppedWorkers: 0 };
+      }
+      return engine.archiveSpace(String(data.spaceId), {
+        stopActiveWorkers: data.stopActiveWorkers !== false,
+      });
+    },
+
+    'POST /api/space/delete': async (data) => {
+      if (!data.spaceId) throw new Error('spaceId is required.');
+      const res = engine.deleteSpace(String(data.spaceId));
+      if (hostClient?.isConfigured()) {
+        // Best-effort notify running workers to stop and archive orphaned worker/verifier conversations.
+        // Never archive space.mainConversationId so a user's bound IDE chat stays untouched.
+        await Promise.allSettled([
+          ...res.runningConversationIds.map((cid) =>
+            hostClient.sendMessage(cid, '[Butler STOP]\nProject Space was deleted. Stop work immediately and end your turn.', {
+              title: 'Butler STOP',
+              asUser: false,
+            }),
+          ),
+          ...res.runConversationIds.map((cid) => hostClient.updateConversation(cid, { archived: true })),
+        ]);
+      }
+      return { ok: true, ...res };
+    },
+
     'POST /api/space/rotate': async (data) => {
       const space = engine.getSpace(String(data.spaceId));
       if (!space) throw new Error(`Space not found: ${data.spaceId}`);
@@ -229,11 +521,11 @@ export function createButlerApiHandlers(
       let spawned = false;
 
       if (!newConversationId && hostClient?.isConfigured()) {
-        const preset = MODEL_PRESETS[space.modelPreset as ModelPreset] || MODEL_PRESETS.balanced;
+        const models = resolveSpaceModels(space);
         const created = await hostClient.createConversation({
           projectId: space.projectId || undefined,
           title: `${space.name} · Butler`,
-          model: preset.coordinator,
+          model: models.coordinator,
           tags: ['butler', 'butler:main', `butler:space:${space.id}`],
         });
         newConversationId = created.conversationId || created.id || '';
@@ -244,7 +536,12 @@ export function createButlerApiHandlers(
             await hostClient.sendMessage(
               newConversationId,
               `Main Chat rotated cleanly for Space "${space.name}" (${space.id}). Acknowledge this checkpoint briefly.\n\n${checkpointMarkdown}`,
-              { title: `Space Rotation: ${space.name}`, asUser: false, projectId: space.projectId || undefined },
+              {
+                title: `Space Rotation: ${space.name}`,
+                asUser: isSidecar,
+                model: isSidecar ? models.coordinator : undefined,
+                projectId: space.projectId || undefined,
+              },
             );
           } catch (err) {
             try {
@@ -282,6 +579,7 @@ export function createButlerApiHandlers(
         slug: data.slug || '',
         track: data.track || 'thread',
         modelTier: data.modelTier || undefined,
+        modelId: data.modelId || data.model || '',
         priority: Number(data.priority) || 0,
         isolationMode: data.isolationMode || undefined,
         baseRef: data.baseRef || '',
@@ -302,6 +600,15 @@ export function createButlerApiHandlers(
         targetRef: data.targetRef || '',
         commitMessage: data.commitMessage || '',
         cleanupWorktree: data.cleanupWorktree !== false,
+        expectedHeadSha: String(data.expectedHeadSha || ''),
+      });
+    },
+
+    'POST /api/task/rebase': async (data) => {
+      if (!data.taskId) throw new Error('taskId is required.');
+      return engine.requestTaskRebase(String(data.taskId), {
+        targetRef: String(data.targetRef || ''),
+        conflictFiles: Array.isArray(data.conflictFiles) ? data.conflictFiles : [],
       });
     },
 
@@ -320,6 +627,11 @@ export function createButlerApiHandlers(
 
     'POST /api/task/retry': async (data) => {
       return engine.retryTask(String(data.taskId), { instruction: data.instruction || '' });
+    },
+
+    'POST /api/task/reverify': async (data) => {
+      if (!data.taskId) throw new Error('taskId is required.');
+      return { task: engine.retriggerVerifier(String(data.taskId)) };
     },
 
     'POST /api/task/claim-verdict': async (data) => {
@@ -346,6 +658,7 @@ export function createButlerApiHandlers(
             force: Boolean(data.forceReleaseWorktree),
             deleteBranch: Boolean(task.landedSha || data.forceReleaseWorktree),
             landedSha: task.landedSha || '',
+            landedHeadSha: task.headSha || '',
           });
         }
       }
@@ -370,7 +683,9 @@ export function createButlerApiHandlers(
     },
 
     'POST /api/ledger/resolve': async (data) => {
-      return { entry: engine.resolveLedgerEntry(String(data.entryId), data.status || 'done') };
+      const entryId = String(data.entryId || '').trim();
+      if (!entryId) throw new Error('entryId is required.');
+      return { entry: engine.resolveLedgerEntry(entryId, data.status || 'done') };
     },
 
     'POST /api/memory/write': async (data) => {
@@ -406,11 +721,15 @@ export function createButlerApiHandlers(
     },
 
     'POST /api/routine/toggle': async (data) => {
-      return { routine: engine.toggleRoutine(String(data.routineId), Boolean(data.enabled)) };
+      const routineId = String(data.routineId || '').trim();
+      if (!routineId) throw new Error('routineId is required.');
+      return { routine: engine.toggleRoutine(routineId, Boolean(data.enabled)) };
     },
 
     'POST /api/routine/delete': async (data) => {
-      return engine.deleteRoutine(String(data.routineId));
+      const routineId = String(data.routineId || '').trim();
+      if (!routineId) throw new Error('routineId is required.');
+      return engine.deleteRoutine(routineId);
     },
 
     'POST /api/backup': async (data) => {
@@ -439,7 +758,7 @@ function buildStandalonePreloadStub(token: string): string {
   return `
     (function(){
       const q = new URLSearchParams(window.location.search);
-      const isLight = q.get('theme') === 'light';
+      const isLight = q.get('theme') === 'light' || (q.get('theme') !== 'dark' && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
       const token = ${safeToken};
       const root = document.documentElement.style;
       const vars = isLight ? {
@@ -467,12 +786,19 @@ function buildStandalonePreloadStub(token: string): string {
         '--placeholder': '#6d7584',
         '--border': 'rgba(255, 255, 255, 0.09)',
         '--card-border': 'rgba(255, 255, 255, 0.13)',
-        '--primary': '#6b9ef5',
+        '--primary': '#2563eb',
         '--primary-foreground': '#ffffff',
         '--error': '#e06c75'
       };
       for (const [k, v] of Object.entries(vars)) root.setProperty(k, v);
       document.documentElement.dataset.theme = isLight ? 'light' : 'dark';
+      window.addEventListener('message', (ev) => {
+        if (ev.data && ev.data.type === 'theme-change' && ev.data.payload && ev.data.payload.cssVariables) {
+          for (const [k, v] of Object.entries(ev.data.payload.cssVariables)) {
+            root.setProperty(k, String(v));
+          }
+        }
+      });
       window.sidecar = {
         conversationId: q.get('conversationId') || '',
         fetch: (u, o = {}) => {
@@ -512,10 +838,19 @@ function isAllowedOrigin(origin: string | undefined, expectedPort: number): bool
   }
 }
 
-function isAllowedFetchSite(secFetchSite?: string | string[]): boolean {
-  if (!secFetchSite) return true;
-  const val = String(Array.isArray(secFetchSite) ? secFetchSite[0] : secFetchSite).trim().toLowerCase();
-  return val === '' || val === 'same-origin' || val === 'none';
+function extractRequestToken(req: { headers: Record<string, string | string[] | undefined> }, url: URL): string {
+  const hdr = req.headers['x-sidecar-token'];
+  if (typeof hdr === 'string' && hdr.trim()) return hdr.trim();
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && /^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
+  return url.searchParams.get('token') || '';
+}
+
+function isAllowedPreloadRequest(req: { headers: Record<string, string | string[] | undefined> }, url: URL, token: string): boolean {
+  if (extractRequestToken(req, url) === token) return true;
+  const sfs = req.headers['sec-fetch-site'];
+  const val = String(Array.isArray(sfs) ? sfs[0] : sfs || '').trim().toLowerCase();
+  return val === 'same-origin';
 }
 
 export interface StandaloneServerHandle {
@@ -559,9 +894,9 @@ export async function startStandaloneServer({
 
     const url = new URL(req.url || '/', `http://127.0.0.1:${boundPort}`);
     if (req.method === 'GET' && url.pathname === '/preload.js') {
-      if (!isAllowedFetchSite(req.headers['sec-fetch-site'])) {
+      if (!isAllowedPreloadRequest(req, url, token)) {
         res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'forbidden cross-site preload request' }));
+        res.end(JSON.stringify({ error: 'forbidden preload request' }));
         return;
       }
       res.writeHead(200, {
@@ -574,20 +909,20 @@ export async function startStandaloneServer({
     }
     if (req.method === 'GET' && STATIC_FILES[url.pathname]) {
       const [file, contentType] = STATIC_FILES[url.pathname];
+      const acceptLang = typeof req.headers['accept-language'] === 'string' ? req.headers['accept-language'] : '';
       const bodyOut =
         url.pathname === '/full'
-          ? renderIndexHtml('full')
+          ? renderIndexHtml('full', acceptLang)
           : url.pathname === '/'
-            ? renderIndexHtml('aux')
+            ? renderIndexHtml('aux', acceptLang)
             : readAsset(file);
       res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
       res.end(bodyOut);
       return;
     }
 
-    if (req.method !== 'GET') {
-      const provided = req.headers['x-sidecar-token'] || url.searchParams.get('token');
-      if (provided !== token) {
+    if (url.pathname.startsWith('/api/')) {
+      if (extractRequestToken(req, url) !== token) {
         res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: 'unauthorized' }));
         return;
@@ -696,7 +1031,7 @@ async function startSidecarMode(): Promise<void> {
   const dataDir = resolveDataDir();
   const engine = new ButlerEngine(dataDir);
   const hostClient = new AntigravityHostClient();
-  const watchdog = new ButlerWatchdog(engine, hostClient, { tickMs: 2000, useAsUser: false });
+  const watchdog = new ButlerWatchdog(engine, hostClient, { tickMs: 2000, useAsUser: true });
 
   for (const [route, [file, contentType]] of Object.entries(STATIC_FILES)) {
     app.page(
@@ -714,6 +1049,7 @@ async function startSidecarMode(): Promise<void> {
 
   const handlers = createButlerApiHandlers(engine, hostClient, {
     configProvider: () => app.config,
+    isSidecar: true,
   });
 
   for (const [routeKey, handler] of Object.entries(handlers)) {
@@ -722,7 +1058,10 @@ async function startSidecarMode(): Promise<void> {
   }
 
   watchdog.start();
-  watchBackendForRestart();
+  watchBackendForRestart(() => {
+    watchdog.stop();
+    engine.close();
+  });
 
   process.on('SIGTERM', () => {
     watchdog.stop();
